@@ -156,7 +156,9 @@ public class ApiClient {
         JSONArray vals = arr.optJSONArray("values");
         if (vals == null) return out;
         for (int i = 0; i < vals.length(); i++) {
-            String v = vals.getJSONObject(i).optString("stringValue", "");
+            JSONObject item = vals.optJSONObject(i);
+            if (item == null) continue;
+            String v = item.optString("stringValue", "");
             if (!v.isEmpty()) out.add(v);
         }
         return out;
