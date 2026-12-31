@@ -1609,6 +1609,7 @@ function renderStudioOverlay() {
 
           <!-- Right Tool Rail (Image 1) -->
           <div class="absolute right-3 top-16 z-20 flex flex-col gap-3">
+            <label class="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Change Photo"><input id="editor-replace-photo" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />🖼</label>
             <button data-action="studio-sheet" data-sheet="stickers" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Stickers">😊</button>
             <button data-action="studio-sheet" data-sheet="audio" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Music">🎵</button>
             <button data-action="studio-sheet" data-sheet="effects" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Effects">✨</button>
@@ -1663,11 +1664,12 @@ function renderStudioOverlay() {
         ` : ''}
 
         ${state.studioLayoutMode && state.studioLayoutImages.length > 0 ? `
-          <div class="absolute right-3 top-20 z-20 rounded-2xl bg-black/60 p-1.5 backdrop-blur">
+          <div class="absolute right-3 top-20 z-20 rounded-2xl bg-black/70 p-2 backdrop-blur shadow-lg">
             <p class="px-1 text-[10px] font-bold">Layout ${state.studioLayoutImages.length}/4</p>
             <div class="mt-1 grid grid-cols-2 gap-1">
-              ${state.studioLayoutImages.map((src) => `<img src="${esc(src)}" class="h-9 w-7 rounded object-cover" />`).join('')}
+              ${state.studioLayoutImages.map((src) => `<img src="${esc(src)}" class="h-10 w-8 rounded object-cover" />`).join('')}
             </div>
+            ${state.studioLayoutImages.length >= 2 ? `<button data-action="studio-layout-done" class="mt-1.5 w-full rounded-lg bg-indigo-600 px-2 py-1 text-[10px] font-bold text-white">Next ›</button>` : ''}
           </div>
         ` : ''}
 
@@ -2049,12 +2051,32 @@ function render() {
       } catch (err) { toast(err.message); }
     });
   }
+  const erp = document.getElementById('editor-replace-photo');
+  if (erp) {
+    erp.addEventListener('change', async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      try {
+        state.studioMedia = await compressImage(f, 920, 440000);
+        state.studioLayoutMode = false;
+        state.studioLayoutImages = [];
+        render();
+      } catch (err) { toast(err.message); }
+    });
+  }
   const cf = document.getElementById('composer-file');
   if (cf) cf.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.composerMedia = await compressImage(f, 900, 440000); render(); } catch (err) { toast(err.message); } } });
   const ea = document.getElementById('edit-avatar-file');
   if (ea) ea.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.editAvatar = await compressImage(f, 280, 140000); render(); } catch (err) { toast(err.message); } } });
   const ec = document.getElementById('edit-cover-file');
   if (ec) ec.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.editCover = await compressImage(f, 920, 440000); render(); } catch (err) { toast(err.message); } } });
+
+  // Keep live camera preview attached across re-renders
+  const camVid = document.getElementById('studio-camera-video');
+  if (camVid && cameraStream && camVid.srcObject !== cameraStream) {
+    camVid.srcObject = cameraStream;
+    void camVid.play().catch(() => {});
+  }
 }
 
 document.addEventListener('click', async (e) => {
@@ -2067,10 +2089,17 @@ document.addEventListener('click', async (e) => {
   // Studio actions
   if (act === 'open-studio') { openStudio(btn.dataset.tab || 'story'); return; }
   if (act === 'close-studio') { closeStudio(); return; }
+  if (act === 'studio-layout-done') {
+    stopCamera();
+    state.studioScreen = 'editor';
+    render();
+    return;
+  }
   if (act === 'studio-tab') {
     state.studioTab = btn.dataset.tab;
     state.studioScreen = 'camera';
     state.studioSheet = null;
+    if (state.studioTab !== 'story') state.studioCreateTextMode = false;
     if (state.studioTab === 'templates') stopCamera();
     else void startCamera();
     render();
