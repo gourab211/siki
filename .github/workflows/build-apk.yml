@@ -1,0 +1,64 @@
+name: Build Siki Android APK
+
+on:
+  push:
+    branches: [ siki-app, main ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Prepare Siki.apk
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Siki.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Siki-Android-APK
+          path: Siki.apk
+          retention-days: 90
+
+      - name: Publish GitHub Release with Siki.apk
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Siki Android APK v1.0.0
+          body: |
+            Download and install **Siki.apk** on your Android device.
+
+            - App Name: **Siki**
+            - Package: `com.siki.app`
+            - Icon: Custom Siki launcher icon
+            - Connects live to: https://vibesphere-902972498607.asia-southeast1.run.app
+          files: Siki.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
