@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Siki — Share Moments, Connect Communities</title>
+    <meta name="description" content="Connect with friends, share photo posts, stories, and reels, join communities, and chat live on Siki." />
+    <meta name="theme-color" content="#4f46e5" />
+    <meta name="apple-mobile-web-app-title" content="Siki" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: 'class',
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+              display: ['Plus Jakarta Sans', 'Inter', 'sans-serif'],
+            },
+          },
+        },
+      };
+    </script>
+    <style>
+      .no-scrollbar::-webkit-scrollbar { display: none; }
+      .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+      .story-ring { background: linear-gradient(135deg, #f59e0b 0%, #ec4899 48%, #6366f1 100%); }
+      @keyframes heartPop {
+        0% { opacity: 0; transform: translate(-50%, -50%) scale(0.4); }
+        25% { opacity: 1; transform: translate(-50%, -50%) scale(1.2); }
+        65% { opacity: 0.95; transform: translate(-50%, -50%) scale(1); }
+        100% { opacity: 0; transform: translate(-50%, -50%) scale(1.28); }
+      }
+      .animate-heart-pop { animation: heartPop 0.85s ease-out forwards; }
+      @keyframes storyProgress {
+        from { width: 0%; }
+        to { width: 100%; }
+      }
+      .animate-story-progress { animation: storyProgress 6s linear forwards; }
+      @keyframes fadeIn {
+        from { opacity: 0; transform: translateY(6px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+      .animate-fade-in { animation: fadeIn 0.22s ease-out forwards; }
+    </style>
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased dark:bg-[#090d16] dark:text-slate-100">
+    <div id="app">
+      <div class="flex min-h-screen items-center justify-center">
+        <div class="flex flex-col items-center gap-3">
+          <img src="/assets/siki-icon.jpg" alt="Siki" class="h-14 w-14 animate-pulse rounded-2xl object-cover shadow-lg ring-2 ring-indigo-500/30" />
+          <p class="text-sm font-semibold text-slate-500">Loading Siki...</p>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,661 @@
+rules_version = '2';
+
+// Assumed Data Model (VibeSphere — Combined Social Feed, Stories, Reels, Groups & DM)
+// - /profiles/{uid} (PII-free): uid, displayName, username, bio, avatarUrl (<=150k), coverUrl (<=500k), location, website, isPublic, createdAt, updatedAt
+// - /posts/{postId}: ownerId, authorName, authorUsername, authorAvatar (<=150k), type ('photo'|'text'|'reel'), caption, mediaUrl (<=500k), bgGradient, audioLabel, location, tags (list<=10 strings<=24), groupId, groupName, isPublic, createdAt, updatedAt
+// - /stories/{storyId}: ownerId, authorName, authorUsername, authorAvatar (<=150k), caption, mediaUrl (<=500k), bgGradient, isPublic, expiresAt, createdAt
+// - /reactions/{postId_ownerId}: postId, postOwnerId, postIsPublic, ownerId, userName, userAvatar (safe URL <=2k), type, createdAt
+// - /comments/{commentId}: postId, postOwnerId, postIsPublic, ownerId, authorName, authorUsername, authorAvatar (safe URL <=2k), text, createdAt
+// - /bookmarks/{ownerId_postId}: ownerId, postId, createdAt (strictly private to ownerId)
+// - /follows/{ownerId_targetUid}: ownerId, targetUid, createdAt (visible strictly to follower/target)
+// - /groups/{groupId}: ownerId, name, description, category, coverUrl (<=500k), bgGradient, isPublic, createdAt
+// - /groupMembers/{groupId_ownerId}: groupId, groupOwnerId, groupIsPublic, ownerId, memberName, memberAvatar (safe URL <=2k), createdAt
+// - /conversations/{minUid__maxUid}: participantIds (sorted 2 uids), participantNames (exact keys, strings 1..80), participantAvatars (exact keys, safe URLs), lastMessage, lastSenderId, createdAt, updatedAt
+// - /messages/{messageId}: conversationId (existing conv), ownerId, recipientId, participantIds (matches conv), text, createdAt
+// - /notifications/{notifId}: recipientUid (existing profile), ownerId, actorName, actorAvatar (safe URL <=2k), type, targetId (verified), text, read, createdAt
+//
+// Access Matrix
+// - profiles: get owner or existing public; list public or own; create/update/delete owner only
+// - posts/stories/groups: get/list public or owner; create owner (verified group consistency on posts); update owner (immutable ownerId, createdAt, isPublic, author*, group*); delete owner
+// - reactions/comments: get/list public post or postOwner or author; create owner (matches parent post visibility & owner); update owner (immutable post*, owner*, author*); delete author or postOwner
+// - bookmarks: get/list/create/delete owner only; update denied
+// - follows: get/list follower or target only; create follower (target profile exists & public/self-owned, no self-follow); delete follower; update denied
+// - groupMembers: get/list public group or groupOwner or member; create member (matches parent group visibility & owner); delete member or groupOwner; update denied
+// - conversations: get/list/create/update strictly participants only (other profile exists, strict map validation); delete denied
+// - messages: get/list strictly participants only; create sender inside existing conversation matching participantIds; delete sender; update denied
+// - notifications: get/list/delete recipient only; create signed-in actor with verified target resource & recipient!=actor & read==false; update recipient toggles read only
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStringBound(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isIsoTimestamp(val) {
+      return val is string
+        && val.size() >= 20
+        && val.size() <= 35
+        && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z$');
+    }
+
+    function isSafeAssetPath(val) {
+      return val.matches('^/assets/[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*$');
+    }
+
+    function isSafeHttpsUrl(val) {
+      return val.matches('^https://[^ \\t\\r\\n"<>()]+$');
+    }
+
+    function isSafeAvatarRef(val) {
+      return val is string
+        && val.size() <= 2000
+        && (val == '' || isSafeAssetPath(val) || isSafeHttpsUrl(val));
+    }
+
+    function isOptionalSafeAvatarRef(data, field) {
+      return !(field in data) || isSafeAvatarRef(data[field]);
+    }
+
+    function isValidMediaUrl(val, maxLen) {
+      return val is string
+        && val.size() <= maxLen
+        && (
+          val == ''
+          || isSafeAssetPath(val)
+          || isSafeHttpsUrl(val)
+          || val.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        );
+    }
+
+    function isOptionalMediaUrl(data, field, maxLen) {
+      return !(field in data) || isValidMediaUrl(data[field], maxLen);
+    }
+
+    function isOptionalGradient(data, field) {
+      return !(field in data)
+        || (data[field] is string
+          && data[field].size() <= 120
+          && (data[field] == '' || data[field].matches('^linear-gradient\\([0-9a-zA-Z ,#%().-]+\\)$')));
+    }
+
+    function isValidWebsite(val) {
+      return val is string
+        && val.size() <= 160
+        && (val == '' || val.matches('^(https://)?[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}(/[^ \\t\\r\\n"<>()]*)?$'));
+    }
+
+    function isValidTagAt(tags, idx) {
+      return tags.size() <= idx || isStringBound(tags[idx], 1, 24);
+    }
+
+    function areValidTags(tags) {
+      return tags is list
+        && tags.size() <= 10
+        && isValidTagAt(tags, 0)
+        && isValidTagAt(tags, 1)
+        && isValidTagAt(tags, 2)
+        && isValidTagAt(tags, 3)
+        && isValidTagAt(tags, 4)
+        && isValidTagAt(tags, 5)
+        && isValidTagAt(tags, 6)
+        && isValidTagAt(tags, 7)
+        && isValidTagAt(tags, 8)
+        && isValidTagAt(tags, 9);
+    }
+
+    function callerDisplayNameMatches(claimedName) {
+      let profilePath = /databases/$(database)/documents/profiles/$(request.auth.uid);
+      return exists(profilePath) && get(profilePath).data.displayName == claimedName;
+    }
+
+    function callerUsernameMatches(claimedUsername) {
+      let profilePath = /databases/$(database)/documents/profiles/$(request.auth.uid);
+      return exists(profilePath) && get(profilePath).data.username == claimedUsername;
+    }
+
+    function callerAvatarMatches(claimedAvatar) {
+      let profilePath = /databases/$(database)/documents/profiles/$(request.auth.uid);
+      return exists(profilePath)
+        && (claimedAvatar == '' || get(profilePath).data.get('avatarUrl', '') == claimedAvatar);
+    }
+
+    function isValidPostGroupRef(groupId, groupName, postIsPublic) {
+      let groupPath = /databases/$(database)/documents/groups/$(groupId);
+      return exists(groupPath)
+        && (get(groupPath).data.isPublic == true || get(groupPath).data.ownerId == request.auth.uid)
+        && (!postIsPublic || get(groupPath).data.isPublic == true)
+        && groupName == get(groupPath).data.name;
+    }
+
+    function postMatchesParentForChild(postId, postOwnerId, postIsPublic) {
+      let postPath = /databases/$(database)/documents/posts/$(postId);
+      return exists(postPath)
+        && get(postPath).data.ownerId == postOwnerId
+        && get(postPath).data.isPublic == postIsPublic
+        && (postIsPublic == true || postOwnerId == request.auth.uid);
+    }
+
+    function groupMatchesParentForMember(groupId, groupOwnerId, groupIsPublic) {
+      let groupPath = /databases/$(database)/documents/groups/$(groupId);
+      return exists(groupPath)
+        && get(groupPath).data.ownerId == groupOwnerId
+        && get(groupPath).data.isPublic == groupIsPublic
+        && (groupIsPublic == true || groupOwnerId == request.auth.uid);
+    }
+
+    function isReadablePost(postId) {
+      let postPath = /databases/$(database)/documents/posts/$(postId);
+      return exists(postPath)
+        && (get(postPath).data.isPublic == true || get(postPath).data.ownerId == request.auth.uid);
+    }
+
+    function isValidNotificationTarget(notifType, targetId, recipientUid) {
+      return (notifType == 'like'
+          && targetId != ''
+          && exists(/databases/$(database)/documents/posts/$(targetId))
+          && get(/databases/$(database)/documents/posts/$(targetId)).data.ownerId == recipientUid
+          && get(/databases/$(database)/documents/posts/$(targetId)).data.isPublic == true
+          && exists(/databases/$(database)/documents/reactions/$(targetId + '_' + request.auth.uid)))
+        || (notifType == 'comment'
+          && targetId != ''
+          && exists(/databases/$(database)/documents/posts/$(targetId))
+          && get(/databases/$(database)/documents/posts/$(targetId)).data.ownerId == recipientUid
+          && get(/databases/$(database)/documents/posts/$(targetId)).data.isPublic == true)
+        || (notifType == 'story_reply'
+          && targetId != ''
+          && exists(/databases/$(database)/documents/stories/$(targetId))
+          && get(/databases/$(database)/documents/stories/$(targetId)).data.ownerId == recipientUid
+          && get(/databases/$(database)/documents/stories/$(targetId)).data.isPublic == true)
+        || (notifType == 'group_join'
+          && targetId != ''
+          && exists(/databases/$(database)/documents/groups/$(targetId))
+          && get(/databases/$(database)/documents/groups/$(targetId)).data.ownerId == recipientUid
+          && get(/databases/$(database)/documents/groups/$(targetId)).data.isPublic == true
+          && exists(/databases/$(database)/documents/groupMembers/$(targetId + '_' + request.auth.uid)))
+        || (notifType == 'follow'
+          && targetId == request.auth.uid
+          && exists(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + recipientUid)))
+        || (notifType == 'message'
+          && targetId != ''
+          && exists(/databases/$(database)/documents/conversations/$(targetId))
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(targetId)).data.participantIds
+          && recipientUid in get(/databases/$(database)/documents/conversations/$(targetId)).data.participantIds);
+    }
+
+    function isValidProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'username', 'isPublic', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'username', 'bio', 'avatarUrl', 'coverUrl',
+          'location', 'website', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == uid
+        && isStringBound(data.displayName, 1, 80)
+        && isStringBound(data.username, 1, 40)
+        && isOptionalString(data, 'bio', 280)
+        && isOptionalMediaUrl(data, 'avatarUrl', 150000)
+        && isOptionalMediaUrl(data, 'coverUrl', 500000)
+        && isOptionalString(data, 'location', 80)
+        && (!('website' in data) || isValidWebsite(data.website))
+        && data.isPublic is bool
+        && isIsoTimestamp(data.createdAt)
+        && isIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidPost(data) {
+      return data.keys().hasAll([
+          'ownerId', 'authorName', 'authorUsername', 'type', 'caption', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'authorName', 'authorUsername', 'authorAvatar', 'type', 'caption',
+          'mediaUrl', 'bgGradient', 'audioLabel', 'location', 'tags', 'groupId',
+          'groupName', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.authorName, 1, 80)
+        && isStringBound(data.authorUsername, 1, 40)
+        && isOptionalMediaUrl(data, 'authorAvatar', 150000)
+        && data.type in ['photo', 'text', 'reel']
+        && isStringBound(data.caption, 1, 2200)
+        && isOptionalMediaUrl(data, 'mediaUrl', 500000)
+        && isOptionalGradient(data, 'bgGradient')
+        && isOptionalString(data, 'audioLabel', 100)
+        && isOptionalString(data, 'location', 80)
+        && (!('tags' in data) || areValidTags(data.tags))
+        && isOptionalString(data, 'groupId', 80)
+        && isOptionalString(data, 'groupName', 80)
+        && data.isPublic is bool
+        && isIsoTimestamp(data.createdAt)
+        && isIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidStory(data) {
+      return data.keys().hasAll(['ownerId', 'authorName', 'authorUsername', 'isPublic', 'expiresAt', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'authorName', 'authorUsername', 'authorAvatar', 'caption',
+          'mediaUrl', 'bgGradient', 'isPublic', 'expiresAt', 'createdAt'
+        ])
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.authorName, 1, 80)
+        && isStringBound(data.authorUsername, 1, 40)
+        && isOptionalMediaUrl(data, 'authorAvatar', 150000)
+        && isOptionalString(data, 'caption', 240)
+        && isOptionalMediaUrl(data, 'mediaUrl', 500000)
+        && isOptionalGradient(data, 'bgGradient')
+        && data.isPublic is bool
+        && isIsoTimestamp(data.expiresAt)
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidReaction(data) {
+      return data.keys().hasAll(['postId', 'postOwnerId', 'postIsPublic', 'ownerId', 'userName', 'type', 'createdAt'])
+        && data.keys().hasOnly([
+          'postId', 'postOwnerId', 'postIsPublic', 'ownerId', 'userName', 'userAvatar', 'type', 'createdAt'
+        ])
+        && isStringBound(data.postId, 1, 80)
+        && isStringBound(data.postOwnerId, 1, 128)
+        && data.postIsPublic is bool
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.userName, 1, 80)
+        && isOptionalSafeAvatarRef(data, 'userAvatar')
+        && data.type in ['like', 'love', 'haha', 'wow', 'sad']
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll([
+          'postId', 'postOwnerId', 'postIsPublic', 'ownerId', 'authorName', 'authorUsername', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'postId', 'postOwnerId', 'postIsPublic', 'ownerId', 'authorName',
+          'authorUsername', 'authorAvatar', 'text', 'createdAt'
+        ])
+        && isStringBound(data.postId, 1, 80)
+        && isStringBound(data.postOwnerId, 1, 128)
+        && data.postIsPublic is bool
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.authorName, 1, 80)
+        && isStringBound(data.authorUsername, 1, 40)
+        && isOptionalSafeAvatarRef(data, 'authorAvatar')
+        && isStringBound(data.text, 1, 1000)
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidBookmark(data) {
+      return data.keys().hasAll(['ownerId', 'postId', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'postId', 'createdAt'])
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.postId, 1, 80)
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidFollow(data) {
+      return data.keys().hasAll(['ownerId', 'targetUid', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'targetUid', 'createdAt'])
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.targetUid, 1, 128)
+        && data.ownerId != data.targetUid
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidGroup(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'category', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'category', 'coverUrl', 'bgGradient', 'isPublic', 'createdAt'
+        ])
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.name, 1, 80)
+        && isStringBound(data.description, 1, 400)
+        && isStringBound(data.category, 1, 40)
+        && isOptionalMediaUrl(data, 'coverUrl', 500000)
+        && isOptionalGradient(data, 'bgGradient')
+        && data.isPublic is bool
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidGroupMember(data) {
+      return data.keys().hasAll(['groupId', 'groupOwnerId', 'groupIsPublic', 'ownerId', 'memberName', 'createdAt'])
+        && data.keys().hasOnly([
+          'groupId', 'groupOwnerId', 'groupIsPublic', 'ownerId', 'memberName', 'memberAvatar', 'createdAt'
+        ])
+        && isStringBound(data.groupId, 1, 80)
+        && isStringBound(data.groupOwnerId, 1, 128)
+        && data.groupIsPublic is bool
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.memberName, 1, 80)
+        && isOptionalSafeAvatarRef(data, 'memberAvatar')
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidConversation(data, convId) {
+      return data.keys().hasAll([
+          'participantIds', 'participantNames', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'participantIds', 'participantNames', 'participantAvatars',
+          'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt'
+        ])
+        && data.participantIds is list
+        && data.participantIds.size() == 2
+        && data.participantIds[0] is string
+        && data.participantIds[1] is string
+        && data.participantIds[0] < data.participantIds[1]
+        && convId == data.participantIds[0] + '__' + data.participantIds[1]
+        && data.participantNames is map
+        && data.participantNames.keys().hasAll(data.participantIds)
+        && data.participantNames.keys().hasOnly(data.participantIds)
+        && isStringBound(data.participantNames[data.participantIds[0]], 1, 80)
+        && isStringBound(data.participantNames[data.participantIds[1]], 1, 80)
+        && (!('participantAvatars' in data) || (
+          data.participantAvatars is map
+          && data.participantAvatars.keys().hasAll(data.participantIds)
+          && data.participantAvatars.keys().hasOnly(data.participantIds)
+          && isSafeAvatarRef(data.participantAvatars[data.participantIds[0]])
+          && isSafeAvatarRef(data.participantAvatars[data.participantIds[1]])
+        ))
+        && isStringBound(data.lastMessage, 1, 500)
+        && isStringBound(data.lastSenderId, 1, 128)
+        && isIsoTimestamp(data.createdAt)
+        && isIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll([
+          'conversationId', 'ownerId', 'recipientId', 'participantIds', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'conversationId', 'ownerId', 'recipientId', 'participantIds', 'text', 'createdAt'
+        ])
+        && isStringBound(data.conversationId, 3, 260)
+        && isStringBound(data.ownerId, 1, 128)
+        && isStringBound(data.recipientId, 1, 128)
+        && data.ownerId != data.recipientId
+        && data.participantIds is list
+        && data.participantIds.size() == 2
+        && data.participantIds[0] < data.participantIds[1]
+        && data.conversationId == data.participantIds[0] + '__' + data.participantIds[1]
+        && data.ownerId in data.participantIds
+        && data.recipientId in data.participantIds
+        && isStringBound(data.text, 1, 1500)
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientUid', 'ownerId', 'actorName', 'type', 'text', 'read', 'createdAt'])
+        && data.keys().hasOnly([
+          'recipientUid', 'ownerId', 'actorName', 'actorAvatar', 'type', 'targetId', 'text', 'read', 'createdAt'
+        ])
+        && isStringBound(data.recipientUid, 1, 128)
+        && isStringBound(data.ownerId, 1, 128)
+        && data.recipientUid != data.ownerId
+        && isStringBound(data.actorName, 1, 80)
+        && isOptionalSafeAvatarRef(data, 'actorAvatar')
+        && data.type in ['like', 'comment', 'follow', 'message', 'group_join', 'story_reply']
+        && isOptionalString(data, 'targetId', 120)
+        && isStringBound(data.text, 1, 280)
+        && data.read is bool
+        && isIsoTimestamp(data.createdAt);
+    }
+
+    match /profiles/{uid} {
+      allow get: if isOwner(uid) || (resource != null && resource.data.isPublic == true);
+      allow list: if resource.data.isPublic == true || (isAuthenticated() && resource.data.uid == request.auth.uid);
+      allow create: if isOwner(uid) && isValidProfile(request.resource.data, uid);
+      allow update: if isOwner(uid)
+        && isValidProfile(request.resource.data, uid)
+        && areImmutableFieldsUnchanged(['uid', 'createdAt', 'isPublic']);
+      allow delete: if false;
+    }
+
+    match /posts/{postId} {
+      allow get, list: if resource.data.isPublic == true || isOwner(resource.data.ownerId);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidPost(request.resource.data)
+        && callerDisplayNameMatches(request.resource.data.authorName)
+        && callerUsernameMatches(request.resource.data.authorUsername)
+        && callerAvatarMatches(request.resource.data.get('authorAvatar', ''))
+        && (
+          (request.resource.data.get('groupId', '') == '' && request.resource.data.get('groupName', '') == '')
+          || (request.resource.data.get('groupId', '') != ''
+            && isValidPostGroupRef(
+              request.resource.data.get('groupId', ''),
+              request.resource.data.get('groupName', ''),
+              request.resource.data.isPublic
+            ))
+        );
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidPost(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'ownerId', 'createdAt', 'isPublic', 'groupId', 'groupName',
+          'authorName', 'authorUsername', 'authorAvatar'
+        ]);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /stories/{storyId} {
+      allow get, list: if resource.data.isPublic == true || isOwner(resource.data.ownerId);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidStory(request.resource.data)
+        && callerDisplayNameMatches(request.resource.data.authorName)
+        && callerUsernameMatches(request.resource.data.authorUsername)
+        && callerAvatarMatches(request.resource.data.get('authorAvatar', ''));
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidStory(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'ownerId', 'createdAt', 'expiresAt', 'isPublic', 'authorName', 'authorUsername', 'authorAvatar'
+        ]);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /reactions/{reactionId} {
+      allow get: if isAuthenticated()
+        && resource != null
+        && (resource.data.postIsPublic == true
+          || resource.data.postOwnerId == request.auth.uid
+          || resource.data.ownerId == request.auth.uid);
+      allow list: if isAuthenticated()
+        && (resource.data.postIsPublic == true
+          || resource.data.postOwnerId == request.auth.uid
+          || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && reactionId == request.resource.data.postId + '_' + request.auth.uid
+        && isValidReaction(request.resource.data)
+        && callerDisplayNameMatches(request.resource.data.userName)
+        && callerAvatarMatches(request.resource.data.get('userAvatar', ''))
+        && postMatchesParentForChild(
+          request.resource.data.postId,
+          request.resource.data.postOwnerId,
+          request.resource.data.postIsPublic
+        );
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidReaction(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'postId', 'postOwnerId', 'postIsPublic', 'ownerId', 'userName', 'userAvatar', 'createdAt'
+        ]);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /comments/{commentId} {
+      allow get: if isAuthenticated()
+        && resource != null
+        && (resource.data.postIsPublic == true
+          || resource.data.postOwnerId == request.auth.uid
+          || resource.data.ownerId == request.auth.uid);
+      allow list: if isAuthenticated()
+        && (resource.data.postIsPublic == true
+          || resource.data.postOwnerId == request.auth.uid
+          || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidComment(request.resource.data)
+        && callerDisplayNameMatches(request.resource.data.authorName)
+        && callerUsernameMatches(request.resource.data.authorUsername)
+        && callerAvatarMatches(request.resource.data.get('authorAvatar', ''))
+        && postMatchesParentForChild(
+          request.resource.data.postId,
+          request.resource.data.postOwnerId,
+          request.resource.data.postIsPublic
+        );
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidComment(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'postId', 'postOwnerId', 'postIsPublic', 'ownerId',
+          'authorName', 'authorUsername', 'authorAvatar', 'createdAt'
+        ]);
+      allow delete: if isAuthenticated()
+        && (resource.data.ownerId == request.auth.uid || resource.data.postOwnerId == request.auth.uid);
+    }
+
+    match /bookmarks/{bookmarkId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && bookmarkId == request.auth.uid + '_' + request.resource.data.postId
+        && isValidBookmark(request.resource.data)
+        && isReadablePost(request.resource.data.postId);
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /follows/{followId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.ownerId == request.auth.uid || resource.data.targetUid == request.auth.uid);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && followId == request.auth.uid + '_' + request.resource.data.targetUid
+        && isValidFollow(request.resource.data)
+        && exists(/databases/$(database)/documents/profiles/$(request.resource.data.targetUid))
+        && get(/databases/$(database)/documents/profiles/$(request.resource.data.targetUid)).data.isPublic == true;
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /groups/{groupId} {
+      allow get, list: if resource.data.isPublic == true || isOwner(resource.data.ownerId);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidGroup(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidGroup(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'isPublic']);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /groupMembers/{memberId} {
+      allow get: if isAuthenticated()
+        && resource != null
+        && (resource.data.groupIsPublic == true
+          || resource.data.groupOwnerId == request.auth.uid
+          || resource.data.ownerId == request.auth.uid);
+      allow list: if isAuthenticated()
+        && (resource.data.groupIsPublic == true
+          || resource.data.groupOwnerId == request.auth.uid
+          || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && memberId == request.resource.data.groupId + '_' + request.auth.uid
+        && isValidGroupMember(request.resource.data)
+        && callerDisplayNameMatches(request.resource.data.memberName)
+        && callerAvatarMatches(request.resource.data.get('memberAvatar', ''))
+        && groupMatchesParentForMember(
+          request.resource.data.groupId,
+          request.resource.data.groupOwnerId,
+          request.resource.data.groupIsPublic
+        );
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && (resource.data.ownerId == request.auth.uid || resource.data.groupOwnerId == request.auth.uid);
+    }
+
+    match /conversations/{convId} {
+      allow get, list: if isAuthenticated() && request.auth.uid in resource.data.participantIds;
+      allow create: if isAuthenticated()
+        && request.auth.uid in request.resource.data.participantIds
+        && request.resource.data.lastSenderId == request.auth.uid
+        && isValidConversation(request.resource.data, convId)
+        && exists(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[0]))
+        && exists(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[1]))
+        && (request.resource.data.participantIds[0] == request.auth.uid
+          || get(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[0])).data.isPublic == true)
+        && (request.resource.data.participantIds[1] == request.auth.uid
+          || get(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[1])).data.isPublic == true)
+        && request.resource.data.participantNames[request.resource.data.participantIds[0]]
+          == get(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[0])).data.displayName
+        && request.resource.data.participantNames[request.resource.data.participantIds[1]]
+          == get(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[1])).data.displayName
+        && (!('participantAvatars' in request.resource.data) || (
+          (request.resource.data.participantAvatars[request.resource.data.participantIds[0]] == ''
+            || request.resource.data.participantAvatars[request.resource.data.participantIds[0]]
+              == get(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[0])).data.get('avatarUrl', ''))
+          && (request.resource.data.participantAvatars[request.resource.data.participantIds[1]] == ''
+            || request.resource.data.participantAvatars[request.resource.data.participantIds[1]]
+              == get(/databases/$(database)/documents/profiles/$(request.resource.data.participantIds[1])).data.get('avatarUrl', ''))
+        ));
+      allow update: if isAuthenticated()
+        && request.auth.uid in resource.data.participantIds
+        && request.resource.data.lastSenderId == request.auth.uid
+        && areImmutableFieldsUnchanged(['participantIds', 'participantNames', 'participantAvatars', 'createdAt'])
+        && isValidConversation(request.resource.data, convId);
+      allow delete: if false;
+    }
+
+    match /messages/{messageId} {
+      allow get, list: if isAuthenticated() && request.auth.uid in resource.data.participantIds;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidMessage(request.resource.data)
+        && exists(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId))
+        && get(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.participantIds == request.resource.data.participantIds;
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /notifications/{notifId} {
+      allow get, list: if isAuthenticated() && resource.data.recipientUid == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.read == false
+        && isValidNotification(request.resource.data)
+        && callerDisplayNameMatches(request.resource.data.actorName)
+        && callerAvatarMatches(request.resource.data.get('actorAvatar', ''))
+        && exists(/databases/$(database)/documents/profiles/$(request.resource.data.recipientUid))
+        && isValidNotificationTarget(
+          request.resource.data.type,
+          request.resource.data.get('targetId', ''),
+          request.resource.data.recipientUid
+        );
+      allow update: if isAuthenticated()
+        && resource.data.recipientUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
+      allow delete: if isAuthenticated() && resource.data.recipientUid == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

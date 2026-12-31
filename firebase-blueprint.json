@@ -1,0 +1,211 @@
+{
+  "entities": {
+    "Profile": {
+      "title": "Public User Profile",
+      "description": "Public social profile metadata with no private PII such as email or phone number.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "username": { "type": "string", "maxLength": 40 },
+        "bio": { "type": "string", "maxLength": 280 },
+        "avatarUrl": { "type": "string", "maxLength": 150000 },
+        "coverUrl": { "type": "string", "maxLength": 500000 },
+        "location": { "type": "string", "maxLength": 80 },
+        "website": { "type": "string", "maxLength": 160 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "displayName", "username", "isPublic", "createdAt", "updatedAt"]
+    },
+    "Post": {
+      "title": "Social Post or Reel",
+      "description": "Feed photo post, Facebook-style colored text post, video/reel post, or group post.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 80 },
+        "authorUsername": { "type": "string", "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 150000 },
+        "type": { "type": "string", "pattern": "^(photo|text|reel)$" },
+        "caption": { "type": "string", "maxLength": 2200 },
+        "mediaUrl": { "type": "string", "maxLength": 500000 },
+        "bgGradient": { "type": "string", "maxLength": 120 },
+        "audioLabel": { "type": "string", "maxLength": 100 },
+        "location": { "type": "string", "maxLength": 80 },
+        "tags": { "type": "array", "maxItems": 10 },
+        "groupId": { "type": "string", "maxLength": 80 },
+        "groupName": { "type": "string", "maxLength": 80 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "authorName", "authorUsername", "type", "caption", "isPublic", "createdAt", "updatedAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "Ephemeral 24-hour style visual story card displayed in the top stories tray.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 80 },
+        "authorUsername": { "type": "string", "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 150000 },
+        "caption": { "type": "string", "maxLength": 240 },
+        "mediaUrl": { "type": "string", "maxLength": 500000 },
+        "bgGradient": { "type": "string", "maxLength": 120 },
+        "isPublic": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "authorName", "authorUsername", "isPublic", "expiresAt", "createdAt"]
+    },
+    "Reaction": {
+      "title": "Post Reaction",
+      "description": "Facebook and Instagram multi-reaction record scoped to its parent post visibility.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "maxLength": 80 },
+        "postOwnerId": { "type": "string", "maxLength": 128 },
+        "postIsPublic": { "type": "boolean" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 80 },
+        "userAvatar": { "type": "string", "maxLength": 2000 },
+        "type": { "type": "string", "pattern": "^(like|love|haha|wow|sad)$" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["postId", "postOwnerId", "postIsPublic", "ownerId", "userName", "type", "createdAt"]
+    },
+    "Comment": {
+      "title": "Post Comment",
+      "description": "Comment on a feed post or reel scoped to parent post visibility.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "maxLength": 80 },
+        "postOwnerId": { "type": "string", "maxLength": 128 },
+        "postIsPublic": { "type": "boolean" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 80 },
+        "authorUsername": { "type": "string", "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 2000 },
+        "text": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["postId", "postOwnerId", "postIsPublic", "ownerId", "authorName", "authorUsername", "text", "createdAt"]
+    },
+    "Bookmark": {
+      "title": "Saved Bookmark",
+      "description": "Private saved post reference owned strictly by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "postId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "postId", "createdAt"]
+    },
+    "Follow": {
+      "title": "Follow Relationship",
+      "description": "Follow edge from ownerId to targetUid scoped strictly to the two participants.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "targetUid", "createdAt"]
+    },
+    "Group": {
+      "title": "Community Group",
+      "description": "Facebook-style community group where users share topic posts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 400 },
+        "category": { "type": "string", "maxLength": 40 },
+        "coverUrl": { "type": "string", "maxLength": 500000 },
+        "bgGradient": { "type": "string", "maxLength": 120 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "name", "description", "category", "isPublic", "createdAt"]
+    },
+    "GroupMember": {
+      "title": "Community Group Membership",
+      "description": "Membership record scoped to parent group visibility.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "maxLength": 80 },
+        "groupOwnerId": { "type": "string", "maxLength": 128 },
+        "groupIsPublic": { "type": "boolean" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "memberAvatar": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["groupId", "groupOwnerId", "groupIsPublic", "ownerId", "memberName", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Direct Message Conversation",
+      "description": "1-to-1 chat thread between two authenticated users.",
+      "type": "object",
+      "properties": {
+        "participantIds": { "type": "array", "maxItems": 2 },
+        "participantNames": { "type": "object" },
+        "participantAvatars": { "type": "object" },
+        "lastMessage": { "type": "string", "maxLength": 500 },
+        "lastSenderId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["participantIds", "participantNames", "lastMessage", "lastSenderId", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Direct Message",
+      "description": "Private 1-to-1 message inside an existing verified conversation.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 260 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "recipientId": { "type": "string", "maxLength": 128 },
+        "participantIds": { "type": "array", "maxItems": 2 },
+        "text": { "type": "string", "maxLength": 1500 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["conversationId", "ownerId", "recipientId", "participantIds", "text", "createdAt"]
+    },
+    "Notification": {
+      "title": "User Notification",
+      "description": "Activity alert delivered to an existing recipientUid with verified target resource.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 80 },
+        "actorAvatar": { "type": "string", "maxLength": 2000 },
+        "type": { "type": "string", "pattern": "^(like|comment|follow|message|group_join|story_reply)$" },
+        "targetId": { "type": "string", "maxLength": 120 },
+        "text": { "type": "string", "maxLength": 280 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["recipientUid", "ownerId", "actorName", "type", "text", "read", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/profiles/{uid}": { "schema": "Profile", "description": "Public social profiles without private PII" },
+    "/posts/{postId}": { "schema": "Post", "description": "Feed photo posts, colored text posts, reels, and group posts" },
+    "/stories/{storyId}": { "schema": "Story", "description": "Stories tray cards" },
+    "/reactions/{reactionId}": { "schema": "Reaction", "description": "Multi-reaction entries keyed by postId_ownerId" },
+    "/comments/{commentId}": { "schema": "Comment", "description": "Comments on posts and reels" },
+    "/bookmarks/{bookmarkId}": { "schema": "Bookmark", "description": "Private saved posts keyed by ownerId_postId" },
+    "/follows/{followId}": { "schema": "Follow", "description": "Follow relationships keyed by ownerId_targetUid" },
+    "/groups/{groupId}": { "schema": "Group", "description": "Community groups" },
+    "/groupMembers/{memberId}": { "schema": "GroupMember", "description": "Group memberships keyed by groupId_ownerId" },
+    "/conversations/{convId}": { "schema": "Conversation", "description": "1-to-1 chat threads keyed by sorted uid__uid" },
+    "/messages/{messageId}": { "schema": "Message", "description": "Direct messages scoped to participantIds" },
+    "/notifications/{notifId}": { "schema": "Notification", "description": "User activity notifications" }
+  }
+}

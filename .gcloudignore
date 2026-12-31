@@ -1,0 +1,13 @@
+.git/
+.env*
+node_modules/
+src/
+vite.config.ts
+tsconfig.json
+*.map
+*.d.ts
+*.tsbuildinfo
+.next/cache/
+.cache/
+.turbo/
+coverage/
