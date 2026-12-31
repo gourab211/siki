@@ -37,7 +37,14 @@ if (fs.existsSync(configPath)) {
 
 const server = http.createServer((req, res) => {
   const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  const pathname = decodeURIComponent(reqUrl.pathname);
+  let pathname = '/';
+  try {
+    pathname = decodeURIComponent(reqUrl.pathname);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
 
   if (pathname === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -57,7 +64,7 @@ const server = http.createServer((req, res) => {
   const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
   const filePath = path.join(publicDir, safePath === '/' ? 'index.html' : safePath);
 
-  if (!filePath.startsWith(publicDir)) {
+  if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -71,22 +78,35 @@ const server = http.createServer((req, res) => {
 
     // Support HTTP Range requests for smooth video seeking & playback on mobile
     if (isMedia && req.headers.range) {
-      const match = /bytes=(\d*)-(\d*)/.exec(req.headers.range);
-      if (match) {
-        const start = match[1] ? Number(match[1]) : 0;
-        const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
-        if (start <= end && start < stat.size) {
-          res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': end - start + 1,
-            'Content-Type': contentType,
-            'Cache-Control': 'public, max-age=86400',
-          });
-          fs.createReadStream(filePath, { start, end }).pipe(res);
-          return;
-        }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range.trim());
+      if (!match || (match[1] === '' && match[2] === '')) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
       }
+      let start = 0;
+      let end = stat.size - 1;
+      if (match[1] === '') {
+        const suffix = Number(match[2]);
+        start = Math.max(0, stat.size - suffix);
+      } else {
+        start = Number(match[1]);
+        if (match[2] !== '') end = Math.min(Number(match[2]), stat.size - 1);
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= stat.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=86400',
+      });
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
     }
 
     res.writeHead(200, {

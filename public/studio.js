@@ -272,19 +272,22 @@ export async function bakeStudioImage({
 
   if (isLayout && layoutImages.length >= 2) {
     const imgs = await Promise.all(layoutImages.slice(0, 4).map(loadImg));
-    const count = imgs.filter(Boolean).length;
-    if (count === 2) {
-      if (imgs[0]) drawCover(imgs[0], 0, 0, W, H / 2 - 4);
-      if (imgs[1]) drawCover(imgs[1], 0, H / 2 + 4, W, H / 2 - 4);
-    } else if (count >= 3) {
+    const validImgs = imgs.filter(Boolean);
+    if (validImgs.length === 1) {
+      drawCover(validImgs[0], 0, 0, W, H);
+    } else if (validImgs.length === 2) {
+      drawCover(validImgs[0], 0, 0, W, H / 2 - 4);
+      drawCover(validImgs[1], 0, H / 2 + 4, W, H / 2 - 4);
+    } else if (validImgs.length >= 3) {
       const cells = [
         [0, 0, W / 2 - 3, H / 2 - 3],
         [W / 2 + 3, 0, W / 2 - 3, H / 2 - 3],
         [0, H / 2 + 3, W / 2 - 3, H / 2 - 3],
         [W / 2 + 3, H / 2 + 3, W / 2 - 3, H / 2 - 3],
       ];
-      cells.forEach(([x, y, cw, ch], i) => {
-        if (imgs[i]) drawCover(imgs[i], x, y, cw, ch);
+      validImgs.slice(0, 4).forEach((im, i) => {
+        const [x, y, cw, ch] = cells[i];
+        drawCover(im, x, y, cw, ch);
       });
     }
   } else if (mediaUrl) {
@@ -309,15 +312,51 @@ export async function bakeStudioImage({
 
   if (overlayText) {
     ctx.save();
-    ctx.fillStyle = 'rgba(0,0,0,0.42)';
-    ctx.fillRect(48, H * 0.42 - 58, W - 96, 116);
+    const raw = String(overlayText).trim().slice(0, 120);
+    ctx.font = 'bold 40px "Plus Jakarta Sans", Inter, sans-serif';
+    const maxW = W - 128;
+    const words = raw.split(/\s+/);
+    const lines = [];
+    let cur = '';
+    for (const w of words) {
+      const test = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(test).width > maxW && cur) {
+        lines.push(cur);
+        cur = w;
+        if (lines.length === 2) break;
+      } else {
+        cur = test;
+      }
+    }
+    if (cur && lines.length < 3) lines.push(cur);
+    const boxH = Math.max(108, lines.length * 52 + 44);
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(48, H * 0.42 - boxH / 2, W - 96, boxH);
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 42px "Plus Jakarta Sans", Inter, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(String(overlayText).slice(0, 44), W / 2, H * 0.42, W - 128);
+    const startY = H * 0.42 - ((lines.length - 1) * 52) / 2;
+    lines.forEach((line, i) => ctx.fillText(line, W / 2, startY + i * 52, maxW));
     ctx.restore();
   }
+
+  const drawRoundRect = (x, y, w, h, r) => {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, r);
+    } else {
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    }
+  };
 
   if (stickers.length > 0) {
     stickers.forEach((st, idx) => {
@@ -326,8 +365,7 @@ export async function bakeStudioImage({
       const y = H * (0.22 + ((idx * 0.19) % 0.46));
       if (/^[A-Z0-9]+$/.test(st)) {
         ctx.fillStyle = 'rgba(255,255,255,0.95)';
-        ctx.beginPath();
-        ctx.roundRect(x - 86, y - 34, 172, 68, 22);
+        drawRoundRect(x - 86, y - 34, 172, 68, 22);
         ctx.fill();
         ctx.fillStyle = '#111827';
         ctx.font = '800 34px "Plus Jakarta Sans", Inter, sans-serif';

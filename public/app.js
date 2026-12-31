@@ -294,9 +294,11 @@ const state = {
   studioSheet: null, // null | 'audio' | 'effects' | 'stickers' | 'green'
   studioPublishing: false,
   cameraActive: false,
+  drafts: {},
 };
 
 let cameraStream = null;
+let studioCountdownTimer = null;
 let lastTap = 0;
 
 const isVideoUrl = (u) => Boolean(u && /\.(mp4|webm|m4v|mov)(\?.*)?$/i.test(u));
@@ -411,11 +413,12 @@ async function compressImage(file, maxDim = 900, maxLen = 440000) {
   c.getContext('2d').drawImage(img, 0, 0, w, h);
   let q = 0.72;
   let out = c.toDataURL('image/jpeg', q);
-  while (out.length > maxLen && q > 0.3) {
-    q -= 0.1;
+  while (out.length > maxLen && q > 0.2) {
+    q = Math.max(0.2, q - 0.1);
     out = c.toDataURL('image/jpeg', q);
+    if (q === 0.2) break;
   }
-  if (out.length > maxLen + 40000) throw new Error('Photo is still too large after compression.');
+  if (out.length > maxLen) throw new Error('Photo is still too large after compression. Try a smaller image.');
   return out;
 }
 
@@ -465,9 +468,34 @@ function captureCameraFrame() {
   return '';
 }
 
+function clearStudioCountdown() {
+  if (studioCountdownTimer) {
+    window.clearInterval(studioCountdownTimer);
+    studioCountdownTimer = null;
+  }
+  state.studioCountdown = 0;
+}
+
+function scheduleStoryAdvance() {
+  window.clearTimeout(state.storyTimer);
+  if (state.storyViewerIdx === null) return;
+  state.storyTimer = window.setTimeout(() => {
+    if (state.storyViewerIdx === null) return;
+    if (state.storyViewerIdx + 1 < getAllStories().length) {
+      state.storyViewerIdx++;
+      scheduleStoryAdvance();
+    } else {
+      state.storyViewerIdx = null;
+    }
+    render();
+  }, 6000);
+}
+
 function openStudio(tab = 'story') {
   if (!ensureSignedIn()) return;
+  clearStudioCountdown();
   stopTrackPreview();
+  state.composerOpen = false;
   state.studioOpen = true;
   state.studioTab = tab;
   state.studioScreen = 'camera';
@@ -483,16 +511,17 @@ function openStudio(tab = 'story') {
 }
 
 function closeStudio() {
+  clearStudioCountdown();
   stopCamera();
   stopTrackPreview();
   state.studioOpen = false;
   state.studioSheet = null;
-  state.studioCountdown = 0;
   render();
 }
 
 function getSelectedAudio() {
-  return AUDIO_TRACKS.find((t) => t.id === state.studioAudioId) || AUDIO_TRACKS[0];
+  if (!state.studioAudioId) return null;
+  return AUDIO_TRACKS.find((t) => t.id === state.studioAudioId) || null;
 }
 
 function getSelectedEffect() {
@@ -618,7 +647,7 @@ async function doGoogleSignIn() {
 
 async function emitNotif(recipientUid, type, text, targetId) {
   const me = getCurrentProfile();
-  if (!auth.currentUser || !me || !recipientUid || recipientUid === auth.currentUser.uid || recipientUid.startsWith('sample-')) return;
+  if (!auth.currentUser || !me || !recipientUid || recipientUid === auth.currentUser.uid || recipientUid.startsWith('sample-')) return false;
   try {
     await addDoc(collection(db, 'notifications'), {
       recipientUid,
@@ -631,7 +660,11 @@ async function emitNotif(recipientUid, type, text, targetId) {
       read: false,
       createdAt: new Date().toISOString(),
     });
-  } catch (_) {}
+    return true;
+  } catch (err) {
+    console.warn('emitNotif failed:', err);
+    return false;
+  }
 }
 
 // Public Firestore listeners
@@ -855,7 +888,7 @@ async function publishFromStudio(target) {
         updatedAt: now,
       });
       state.activeTab = 'reels';
-      toast('Reel published! 🎬');
+      toast(target === 'close_friends' ? 'Reel shared to Close Friends ★' : 'Reel published! 🎬');
     } else {
       await addDoc(collection(db, 'stories'), {
         ownerId: u.uid,
@@ -882,6 +915,10 @@ async function publishFromStudio(target) {
 }
 
 async function repostPost(post) {
+  if (!post.isPublic) {
+    toast('Private posts cannot be reposted.');
+    return;
+  }
   const u = ensureSignedIn();
   const me = getCurrentProfile();
   if (!u || !me) return;
@@ -889,13 +926,14 @@ async function repostPost(post) {
     const now = new Date().toISOString();
     const tagKey = `repost_${post.id.slice(0, 14).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
     const tags = Array.from(new Set(['repost', tagKey, ...(post.tags || [])])).slice(0, 10);
+    const cleanCaption = String(post.caption || '').replace(/^(Reposted from @[a-zA-Z0-9._-]+:\s*)+/i, '');
     await addDoc(collection(db, 'posts'), {
       ownerId: u.uid,
       authorName: me.displayName,
       authorUsername: me.username,
       authorAvatar: me.avatarUrl || '',
       type: post.type,
-      caption: `Reposted from @${post.authorUsername}: ${post.caption}`.slice(0, 2200),
+      caption: `Reposted from @${post.authorUsername}: ${cleanCaption}`.slice(0, 2200),
       mediaUrl: post.type === 'text' ? '' : (post.mediaUrl || ''),
       bgGradient: post.type === 'text' ? safeGrad(post.bgGradient) : '',
       audioLabel: post.audioLabel || '',
@@ -1216,7 +1254,8 @@ function renderMainContent() {
     const list = state.reelsFilter === 'friends'
       ? baseList.filter((r) => fSet.has(r.ownerId) || r.ownerId === state.user?.uid)
       : baseList;
-    const shown = list.length ? list : baseList;
+    const friendsFallback = state.reelsFilter === 'friends' && list.length === 0;
+    const shown = friendsFallback ? baseList : list;
 
     return `
       <div class="space-y-3">
@@ -1231,6 +1270,7 @@ function renderMainContent() {
           </div>
           <button data-action="reel-toggle-mute" class="flex h-9 w-9 items-center justify-center rounded-full bg-slate-200/80 text-base dark:bg-slate-800">${state.reelMuted ? '🔇' : '🔊'}</button>
         </div>
+        ${friendsFallback ? `<p class="rounded-xl bg-indigo-50 px-3 py-2 text-center text-xs font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">No friends' reels yet — showing all reels</p>` : ''}
 
         <div class="mx-auto flex max-w-[430px] flex-col gap-5 snap-y snap-mandatory">
           ${shown.map((r, idx) => {
@@ -1303,7 +1343,11 @@ function renderMainContent() {
         <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-3 sm:gap-2">
           ${filtered.map((p) => `
             <button data-action="open-explore-post" data-id="${esc(p.id)}" class="group relative aspect-square overflow-hidden rounded-xl bg-slate-200 dark:bg-slate-800">
-              ${safeMedia(p.mediaUrl) ? `<img src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />` : `<div class="flex h-full w-full items-center justify-center p-4 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="line-clamp-4 font-display text-xs font-bold text-white">${esc(p.caption)}</p></div>`}
+              ${safeMedia(p.mediaUrl)
+                ? isVideoUrl(p.mediaUrl)
+                  ? `<video src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover" muted playsinline preload="metadata"></video>`
+                  : `<img src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />`
+                : `<div class="flex h-full w-full items-center justify-center p-4 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="line-clamp-4 font-display text-xs font-bold text-white">${esc(p.caption)}</p></div>`}
               ${p.type === 'reel' ? `<span class="absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-bold text-white">▶</span>` : ''}
             </button>
           `).join('')}
@@ -1477,7 +1521,7 @@ function renderMainContent() {
           ${[['grid', 'Grid'], ['feed', 'Feed'], ['reels', 'Reels'], ...(isSelf ? [['saved', 'Saved']] : [])].map(([id, label]) => `<button data-action="profile-subtab" data-tab="${id}" class="flex-1 border-b-2 py-3 text-xs font-bold ${state.profileSubTab === id ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500'}">${label}</button>`).join('')}
         </div>
       </section>
-      ${showList.length === 0 ? `<div class="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-[#111827]">Nothing here yet.</div>` : state.profileSubTab === 'feed' || state.profileSubTab === 'saved' ? `<div class="space-y-4">${showList.map(renderPostCard).join('')}</div>` : `<div class="grid grid-cols-2 gap-1.5 sm:grid-cols-3">${showList.map((p) => `<div class="aspect-square overflow-hidden rounded-xl bg-slate-200 dark:bg-slate-800">${safeMedia(p.mediaUrl) ? `<img src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover" />` : `<div class="flex h-full w-full items-center justify-center p-4 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="line-clamp-4 font-display text-xs font-bold text-white">${esc(p.caption)}</p></div>`}</div>`).join('')}</div>`}
+      ${showList.length === 0 ? `<div class="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-[#111827]">Nothing here yet.</div>` : state.profileSubTab === 'feed' || state.profileSubTab === 'saved' ? `<div class="space-y-4">${showList.map(renderPostCard).join('')}</div>` : `<div class="grid grid-cols-2 gap-1.5 sm:grid-cols-3">${showList.map((p) => `<button data-action="open-explore-post" data-id="${esc(p.id)}" class="relative aspect-square overflow-hidden rounded-xl bg-slate-200 dark:bg-slate-800">${safeMedia(p.mediaUrl) ? (isVideoUrl(p.mediaUrl) ? `<video src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover" muted playsinline preload="metadata"></video>` : `<img src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover" />`) : `<div class="flex h-full w-full items-center justify-center p-4 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="line-clamp-4 font-display text-xs font-bold text-white">${esc(p.caption)}</p></div>`}${p.type === 'reel' ? `<span class="absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-bold text-white">▶</span>` : ''}</button>`).join('')}</div>`}
     </div>
   `;
 }
@@ -1543,10 +1587,13 @@ function renderStudioOverlay() {
             </div>
           ` : ''}
 
-          <h3 class="mb-3 font-display text-base font-bold">${state.templatesSubTab === 'saved' ? 'Saved templates' : 'Recommended for you'}</h3>
-          ${shownTpls.length === 0 ? `<p class="py-12 text-center text-xs text-slate-500">No saved templates yet. Tap 📑 on any template to save it!</p>` : `
+          ${shownTpls.length === 0 ? `
+            <h3 class="mb-3 font-display text-base font-bold">Saved templates</h3>
+            <p class="py-12 text-center text-xs text-slate-500">No saved templates yet. Tap 📑 on any template to save it!</p>
+          ` : others.length > 0 ? `
+            <h3 class="mb-3 font-display text-base font-bold">${state.templatesSubTab === 'saved' ? 'Saved templates' : 'Recommended for you'}</h3>
             <div class="grid grid-cols-2 gap-3">
-              ${(others.length ? others : shownTpls).map((t) => `
+              ${others.map((t) => `
                 <div class="relative aspect-[9/14] overflow-hidden rounded-2xl bg-slate-900">
                   <img src="${esc(t.cover)}" class="h-full w-full object-cover" />
                   <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/30 via-transparent to-black/80"></div>
@@ -1558,7 +1605,7 @@ function renderStudioOverlay() {
                 </div>
               `).join('')}
             </div>
-          `}
+          ` : ''}
         </div>
 
         ${renderStudioBottomTabs()}
@@ -1598,11 +1645,11 @@ function renderStudioOverlay() {
             <button data-action="studio-back-camera" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-xl backdrop-blur">←</button>
             <div class="flex flex-col items-center">
               <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1.5 backdrop-blur">
-                <img src="${esc(audio.cover)}" class="h-6 w-6 rounded-md object-cover" />
-                <button data-action="studio-sheet" data-sheet="audio" class="max-w-[150px] truncate text-xs font-bold">${esc(audio.title)}</button>
-                <button data-action="studio-clear-audio" class="flex h-4 w-4 items-center justify-center rounded-full bg-white text-[10px] font-bold text-black">×</button>
+                ${audio ? `<img src="${esc(audio.cover)}" class="h-6 w-6 rounded-md object-cover" />` : `<span class="text-xs">🎵</span>`}
+                <button data-action="studio-sheet" data-sheet="audio" class="max-w-[150px] truncate text-xs font-bold">${audio ? esc(audio.title) : 'Add audio'}</button>
+                ${audio ? `<button data-action="studio-clear-audio" class="flex h-4 w-4 items-center justify-center rounded-full bg-white text-[10px] font-bold text-black">×</button>` : ''}
               </div>
-              <span class="mt-1 text-[10px] font-medium text-white/80 drop-shadow">Suggested audio</span>
+              <span class="mt-1 text-[10px] font-medium text-white/80 drop-shadow">${audio ? 'Suggested audio' : 'Original audio'}</span>
             </div>
             <span class="w-10"></span>
           </div>
@@ -1838,7 +1885,7 @@ function renderModals() {
         <div data-action="close-reel-comments" class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-3 sm:items-center backdrop-blur-sm">
           <div class="flex max-h-[75vh] w-full max-w-md flex-col rounded-3xl bg-white shadow-2xl dark:bg-[#111827]" onclick="event.stopPropagation()">
             <div class="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800"><h3 class="text-sm font-bold">Comments (${rcs.length})</h3><button data-action="close-reel-comments" class="text-slate-400">✕</button></div>
-            <div class="flex-1 space-y-3 overflow-y-auto p-4">${rcs.length === 0 ? `<p class="py-8 text-center text-xs text-slate-500">No comments yet.</p>` : rcs.map((c) => `<div class="flex items-start gap-2.5">${avatarHtml(c.authorName, c.authorAvatar, 'xs')}<div class="min-w-0 flex-1 rounded-2xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800"><span class="font-bold">${esc(c.authorName)}</span><p class="mt-0.5">${esc(c.text)}</p></div></div>`).join('')}</div>
+            <div class="flex-1 space-y-3 overflow-y-auto p-4">${rcs.length === 0 ? `<p class="py-8 text-center text-xs text-slate-500">No comments yet.</p>` : rcs.map((c) => `<div class="flex items-start gap-2.5">${avatarHtml(c.authorName, c.authorAvatar, 'xs')}<div class="min-w-0 flex-1 rounded-2xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800"><div class="flex items-center justify-between gap-2"><span class="truncate font-bold">${esc(c.authorName)}</span>${state.user && (c.ownerId === state.user.uid || c.postOwnerId === state.user.uid) ? `<button data-action="delete-comment" data-id="${esc(c.id)}" class="text-[10px] text-slate-400 hover:text-rose-500">✕</button>` : ''}</div><p class="mt-0.5">${esc(c.text)}</p></div></div>`).join('')}</div>
             <form data-form="comment" data-id="${esc(rp.id)}" class="flex items-center gap-2 border-t border-slate-100 p-3 dark:border-slate-800"><input name="text" type="text" maxlength="1000" placeholder="Add a comment..." class="flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" /><button type="submit" class="rounded-full bg-gradient-to-tr from-pink-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white">Send</button></form>
           </div>
         </div>
@@ -1907,7 +1954,11 @@ function renderModals() {
       <div data-action="close-explore-modal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
         <div class="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl dark:bg-[#111827]" onclick="event.stopPropagation()">
           <div class="flex items-center justify-between px-4 py-3"><div class="flex items-center gap-2">${avatarHtml(p.authorName, p.authorAvatar, 'sm')}<div><p class="text-sm font-bold">${esc(p.authorName)}</p><p class="text-xs text-slate-500">@${esc(p.authorUsername)}</p></div></div><button data-action="close-explore-modal" class="text-slate-400">✕</button></div>
-          ${safeMedia(p.mediaUrl) ? `<img src="${esc(safeMedia(p.mediaUrl))}" class="max-h-[420px] w-full object-cover" />` : `<div class="flex min-h-[200px] items-center justify-center p-8 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="font-display text-xl font-bold text-white">${esc(p.caption)}</p></div>`}
+          ${safeMedia(p.mediaUrl)
+            ? isVideoUrl(p.mediaUrl)
+              ? `<video src="${esc(safeMedia(p.mediaUrl))}" class="max-h-[420px] w-full bg-black object-cover" controls playsinline autoplay loop></video>`
+              : `<img src="${esc(safeMedia(p.mediaUrl))}" class="max-h-[420px] w-full object-cover" />`
+            : `<div class="flex min-h-[200px] items-center justify-center p-8 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="font-display text-xl font-bold text-white">${esc(p.caption)}</p></div>`}
           <div class="p-4 text-sm">${safeMedia(p.mediaUrl) ? `<p>${esc(p.caption)}</p>` : ''}<p class="mt-2 text-xs text-slate-500">${reactionsFor(p.id).length} likes · ${commentsFor(p.id).length} comments</p></div>
         </div>
       </div>
@@ -1955,6 +2006,23 @@ function render() {
 
   const root = document.getElementById('app');
   if (!root) return;
+  const activeEl = document.activeElement;
+  let focusSnap = null;
+  if (activeEl && root.contains(activeEl) && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') && activeEl.type !== 'file') {
+    const form = activeEl.closest('form[data-form]');
+    focusSnap = {
+      id: activeEl.id || '',
+      formKind: form?.dataset.form || '',
+      formId: form?.dataset.id || '',
+      name: activeEl.name || '',
+      value: activeEl.value,
+      start: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
+      end: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null,
+    };
+    if (focusSnap.formKind && focusSnap.name) {
+      state.drafts[`${focusSnap.formKind}:${focusSnap.formId}:${focusSnap.name}`] = focusSnap.value;
+    }
+  }
   root.innerHTML = `
     <div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#090d16] dark:text-slate-100">
       <!-- Mobile Header (Image 6 style: + | Siki | Heart) -->
@@ -2023,7 +2091,7 @@ function render() {
 
   // Bind dynamic inputs
   const es = document.getElementById('explore-search');
-  if (es) es.addEventListener('input', (e) => { state.exploreQuery = e.target.value; render(); const r = document.getElementById('explore-search'); if (r) { r.focus(); r.setSelectionRange(r.value.length, r.value.length); } });
+  if (es) es.addEventListener('input', (e) => { state.exploreQuery = e.target.value; render(); });
   const sci = document.getElementById('studio-caption-input');
   if (sci) sci.addEventListener('input', (e) => { state.studioCaption = e.target.value; });
   const sti = document.getElementById('studio-text-input');
@@ -2032,6 +2100,7 @@ function render() {
   if (sgf) {
     sgf.addEventListener('change', async (e) => {
       const f = e.target.files?.[0];
+      e.target.value = '';
       if (!f) return;
       try {
         const compressed = await compressImage(f, 920, 440000);
@@ -2041,6 +2110,7 @@ function render() {
             state.studioMedia = compressed;
             if (state.studioLayoutImages.length >= 4) { stopCamera(); state.studioScreen = 'editor'; }
           }
+          toast(`Added photo ${state.studioLayoutImages.length}/4`);
           render();
         } else {
           state.studioMedia = compressed;
@@ -2055,6 +2125,7 @@ function render() {
   if (erp) {
     erp.addEventListener('change', async (e) => {
       const f = e.target.files?.[0];
+      e.target.value = '';
       if (!f) return;
       try {
         state.studioMedia = await compressImage(f, 920, 440000);
@@ -2065,11 +2136,36 @@ function render() {
     });
   }
   const cf = document.getElementById('composer-file');
-  if (cf) cf.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.composerMedia = await compressImage(f, 900, 440000); render(); } catch (err) { toast(err.message); } } });
+  if (cf) cf.addEventListener('change', async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) { try { state.composerMedia = await compressImage(f, 900, 440000); render(); } catch (err) { toast(err.message); } } });
   const ea = document.getElementById('edit-avatar-file');
-  if (ea) ea.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.editAvatar = await compressImage(f, 280, 140000); render(); } catch (err) { toast(err.message); } } });
+  if (ea) ea.addEventListener('change', async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) { try { state.editAvatar = await compressImage(f, 280, 140000); render(); } catch (err) { toast(err.message); } } });
   const ec = document.getElementById('edit-cover-file');
-  if (ec) ec.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.editCover = await compressImage(f, 920, 440000); render(); } catch (err) { toast(err.message); } } });
+  if (ec) ec.addEventListener('change', async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) { try { state.editCover = await compressImage(f, 920, 440000); render(); } catch (err) { toast(err.message); } } });
+
+  // Restore saved form drafts so live snapshot updates don't wipe typed text
+  root.querySelectorAll('form[data-form] input[name], form[data-form] textarea[name]').forEach((el) => {
+    const form = el.closest('form[data-form]');
+    const key = `${form?.dataset.form || ''}:${form?.dataset.id || ''}:${el.name}`;
+    if (key in state.drafts && el.type !== 'file') el.value = state.drafts[key];
+  });
+  if (focusSnap) {
+    let targetEl = null;
+    if (focusSnap.id) {
+      targetEl = document.getElementById(focusSnap.id);
+    } else if (focusSnap.formKind && focusSnap.name) {
+      const sel = focusSnap.formId
+        ? `form[data-form="${focusSnap.formKind}"][data-id="${focusSnap.formId}"] [name="${focusSnap.name}"]`
+        : `form[data-form="${focusSnap.formKind}"] [name="${focusSnap.name}"]`;
+      targetEl = root.querySelector(sel);
+    }
+    if (targetEl) {
+      if (targetEl.value !== focusSnap.value) targetEl.value = focusSnap.value;
+      targetEl.focus({ preventScroll: true });
+      if (focusSnap.start !== null && focusSnap.end !== null && typeof targetEl.setSelectionRange === 'function') {
+        try { targetEl.setSelectionRange(focusSnap.start, focusSnap.end); } catch (_) {}
+      }
+    }
+  }
 
   // Keep live camera preview attached across re-renders
   const camVid = document.getElementById('studio-camera-video');
@@ -2078,6 +2174,14 @@ function render() {
     void camVid.play().catch(() => {});
   }
 }
+
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!el || !el.name || el.type === 'file') return;
+  const form = el.closest?.('form[data-form]');
+  if (!form) return;
+  state.drafts[`${form.dataset.form}:${form.dataset.id || ''}:${el.name}`] = el.value;
+});
 
 document.addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-action]');
@@ -2090,12 +2194,22 @@ document.addEventListener('click', async (e) => {
   if (act === 'open-studio') { openStudio(btn.dataset.tab || 'story'); return; }
   if (act === 'close-studio') { closeStudio(); return; }
   if (act === 'studio-layout-done') {
+    if (state.studioLayoutImages.length === 0) {
+      toast('Capture or pick at least 1 photo first.');
+      return;
+    }
+    if (state.studioLayoutImages.length === 1) {
+      state.studioMedia = state.studioLayoutImages[0];
+      state.studioLayoutMode = false;
+      state.studioLayoutImages = [];
+    }
     stopCamera();
     state.studioScreen = 'editor';
     render();
     return;
   }
   if (act === 'studio-tab') {
+    clearStudioCountdown();
     state.studioTab = btn.dataset.tab;
     state.studioScreen = 'camera';
     state.studioSheet = null;
@@ -2106,6 +2220,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (act === 'studio-back-camera') {
+    clearStudioCountdown();
     state.studioScreen = 'camera';
     state.studioSheet = null;
     render();
@@ -2156,7 +2271,7 @@ document.addEventListener('click', async (e) => {
     render();
     return;
   }
-  if (act === 'studio-clear-audio') { stopTrackPreview(); state.studioAudioId = 'coastal-drift'; toast('Audio reset to Original'); return; }
+  if (act === 'studio-clear-audio') { stopTrackPreview(); state.studioAudioId = ''; toast('Audio cleared'); return; }
   if (act === 'studio-pick-effect' || act === 'studio-quick-effect') { state.studioEffectId = btn.dataset.id; state.studioSheet = null; render(); return; }
   if (act === 'studio-pick-green') { state.studioGreenBgId = btn.dataset.id; state.studioSheet = null; render(); return; }
   if (act === 'studio-add-sticker') { state.studioStickers.push(btn.dataset.st); state.studioSheet = null; render(); return; }
@@ -2173,6 +2288,7 @@ document.addEventListener('click', async (e) => {
   if (act === 'use-template') {
     const tpl = TEMPLATES.find((t) => t.id === btn.dataset.id);
     if (!tpl) return;
+    clearStudioCountdown();
     stopCamera();
     state.studioTab = 'reel';
     state.studioMedia = tpl.cover;
@@ -2187,6 +2303,7 @@ document.addEventListener('click', async (e) => {
   }
   if (act === 'studio-shutter') {
     const snap = async () => {
+      if (!state.studioOpen || state.studioScreen !== 'camera') return;
       const frame = captureCameraFrame();
       if (state.studioLayoutMode && frame) {
         state.studioLayoutImages.push(frame);
@@ -2204,14 +2321,19 @@ document.addEventListener('click', async (e) => {
       render();
     };
     if (state.studioTimerSec > 0) {
+      if (studioCountdownTimer) { clearStudioCountdown(); render(); return; }
       let c = state.studioTimerSec;
       state.studioCountdown = c;
       render();
-      const iv = window.setInterval(() => {
+      studioCountdownTimer = window.setInterval(() => {
         c--;
-        state.studioCountdown = c;
-        if (c <= 0) { window.clearInterval(iv); void snap(); }
-        else render();
+        if (c <= 0) {
+          clearStudioCountdown();
+          void snap();
+        } else {
+          state.studioCountdown = c;
+          render();
+        }
       }, 1000);
     } else {
       await snap();
@@ -2266,10 +2388,11 @@ document.addEventListener('click', async (e) => {
   else if (act === 'open-signin') { state.authError = ''; state.showBrowserLink = window.self !== window.top; state.signInOpen = true; render(); }
   else if (act === 'close-signin') { state.signInOpen = false; render(); }
   else if (act === 'google-signin') { await doGoogleSignIn(); }
-  else if (act === 'signout') { await signOut(auth); toast('Signed out.'); }
+  else if (act === 'signout') { try { await signOut(auth); toast('Signed out.'); } catch (err) { toast(err.message || 'Sign out failed.'); } }
   else if (act === 'seed-starter') { await seedStarter(); }
   else if (act === 'open-composer') {
     if (!ensureSignedIn()) return;
+    Object.keys(state.drafts).forEach((k) => { if (k.startsWith('composer:')) delete state.drafts[k]; });
     state.composerMode = btn.dataset.mode || 'post';
     state.composerGroupId = btn.dataset.gid || '';
     state.composerMedia = '';
@@ -2296,11 +2419,28 @@ document.addEventListener('click', async (e) => {
     if (state.openComments.has(id)) state.openComments.delete(id);
     else state.openComments.add(id);
     render();
-  } else if (act === 'delete-comment') { await deleteDoc(doc(db, 'comments', btn.dataset.id)); }
-  else if (act === 'delete-post') { await deleteDoc(doc(db, 'posts', btn.dataset.id)); toast('Post deleted.'); }
-  else if (act === 'bookmark-post') { const p = getAllPosts().find((x) => x.id === btn.dataset.id); if (p) await toggleBookmark(p); }
-  else if (act === 'share-post') { navigator.clipboard?.writeText(`${window.location.origin}/?post=${encodeURIComponent(btn.dataset.id)}`); toast('Link copied!'); }
-  else if (act === 'tag-search') { state.exploreQuery = `#${btn.dataset.tag}`; state.activeTab = 'explore'; render(); }
+  } else if (act === 'delete-comment') {
+    try { await deleteDoc(doc(db, 'comments', btn.dataset.id)); }
+    catch (err) { toast(err.message || 'Could not delete comment.'); }
+  } else if (act === 'delete-post') {
+    const pid = btn.dataset.id;
+    try {
+      await deleteDoc(doc(db, 'posts', pid));
+      if (state.exploreModalPost?.id === pid) state.exploreModalPost = null;
+      if (state.reelCommentPostId === pid) state.reelCommentPostId = null;
+      toast('Post deleted.');
+    } catch (err) { toast(err.message || 'Could not delete post.'); }
+  } else if (act === 'bookmark-post') { const p = getAllPosts().find((x) => x.id === btn.dataset.id); if (p) await toggleBookmark(p); }
+  else if (act === 'share-post') {
+    const url = `${window.location.origin}/?post=${encodeURIComponent(btn.dataset.id)}`;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(url);
+      toast('Link copied!');
+    } catch {
+      toast('Share link: ' + url);
+    }
+  } else if (act === 'tag-search') { state.exploreQuery = `#${btn.dataset.tag}`; state.activeTab = 'explore'; render(); }
   else if (act === 'open-explore-post') { state.exploreModalPost = getAllPosts().find((x) => x.id === btn.dataset.id) || null; render(); }
   else if (act === 'close-explore-modal') { state.exploreModalPost = null; render(); }
   else if (act === 'group-cat') { state.groupCategory = btn.dataset.cat; render(); }
@@ -2310,24 +2450,54 @@ document.addEventListener('click', async (e) => {
   else if (act === 'open-profile') { state.viewedProfileUid = btn.dataset.uid; state.activeTab = 'profile'; render(); }
   else if (act === 'profile-subtab') { state.profileSubTab = btn.dataset.tab; render(); }
   else if (act === 'start-chat' || act === 'select-chat') { state.activeChatUid = btn.dataset.uid; state.activeTab = 'messages'; render(); }
-  else if (act === 'read-notif') { await updateDoc(doc(db, 'notifications', btn.dataset.id), { read: true }); }
-  else if (act === 'mark-all-read') { for (const n of state.notifications.filter((x) => !x.read)) await updateDoc(doc(db, 'notifications', n.id), { read: true }); toast('All caught up!'); }
-  else if (act === 'delete-notif') { await deleteDoc(doc(db, 'notifications', btn.dataset.id)); }
-  else if (act === 'view-story') {
+  else if (act === 'read-notif') {
+    const n = state.notifications.find((x) => x.id === btn.dataset.id);
+    if (n?.read) return;
+    try { await updateDoc(doc(db, 'notifications', btn.dataset.id), { read: true }); }
+    catch (err) { toast(err.message || 'Could not update notification.'); }
+  } else if (act === 'mark-all-read') {
+    try {
+      const unread = state.notifications.filter((x) => !x.read);
+      for (const n of unread) await updateDoc(doc(db, 'notifications', n.id), { read: true });
+      toast('All caught up!');
+    } catch (err) { toast(err.message || 'Could not mark all read.'); }
+  } else if (act === 'delete-notif') {
+    try { await deleteDoc(doc(db, 'notifications', btn.dataset.id)); }
+    catch (err) { toast(err.message || 'Could not delete notification.'); }
+  } else if (act === 'view-story') {
     state.storyViewerIdx = Number(btn.dataset.idx);
-    window.clearTimeout(state.storyTimer);
-    state.storyTimer = window.setTimeout(() => {
-      if (state.storyViewerIdx !== null && state.storyViewerIdx + 1 < getAllStories().length) state.storyViewerIdx++;
-      else state.storyViewerIdx = null;
-      render();
-    }, 6000);
+    scheduleStoryAdvance();
     render();
   } else if (act === 'close-story') { window.clearTimeout(state.storyTimer); state.storyViewerIdx = null; render(); }
-  else if (act === 'prev-story') { state.storyViewerIdx = Math.max(0, state.storyViewerIdx - 1); render(); }
-  else if (act === 'next-story') { state.storyViewerIdx = state.storyViewerIdx + 1 < getAllStories().length ? state.storyViewerIdx + 1 : null; render(); }
-  else if (act === 'delete-story') { await deleteDoc(doc(db, 'stories', btn.dataset.id)); state.storyViewerIdx = null; toast('Story deleted.'); }
-  else if (act === 'open-edit-profile') { const p = getCurrentProfile(); state.editAvatar = p?.avatarUrl || ''; state.editCover = p?.coverUrl || ''; state.editProfileOpen = true; render(); }
-  else if (act === 'close-edit-profile') { state.editProfileOpen = false; render(); }
+  else if (act === 'prev-story') {
+    state.storyViewerIdx = Math.max(0, state.storyViewerIdx - 1);
+    scheduleStoryAdvance();
+    render();
+  } else if (act === 'next-story') {
+    if (state.storyViewerIdx + 1 < getAllStories().length) {
+      state.storyViewerIdx++;
+      scheduleStoryAdvance();
+    } else {
+      window.clearTimeout(state.storyTimer);
+      state.storyViewerIdx = null;
+    }
+    render();
+  } else if (act === 'delete-story') {
+    try {
+      await deleteDoc(doc(db, 'stories', btn.dataset.id));
+      window.clearTimeout(state.storyTimer);
+      state.storyViewerIdx = null;
+      toast('Story deleted.');
+      render();
+    } catch (err) { toast(err.message || 'Could not delete story.'); }
+  } else if (act === 'open-edit-profile') {
+    Object.keys(state.drafts).forEach((k) => { if (k.startsWith('edit-profile:')) delete state.drafts[k]; });
+    const p = getCurrentProfile();
+    state.editAvatar = p?.avatarUrl || '';
+    state.editCover = p?.coverUrl || '';
+    state.editProfileOpen = true;
+    render();
+  } else if (act === 'close-edit-profile') { state.editProfileOpen = false; render(); }
 });
 
 document.addEventListener('submit', async (e) => {
@@ -2335,26 +2505,51 @@ document.addEventListener('submit', async (e) => {
   if (!form) return;
   e.preventDefault();
   const kind = form.dataset.form;
+  const fid = form.dataset.id || '';
   const fd = new FormData(form);
+  const clearFormDrafts = (k, id = '') => {
+    const prefix = `${k}:${id}:`;
+    Object.keys(state.drafts).forEach((key) => { if (key.startsWith(prefix)) delete state.drafts[key]; });
+  };
 
   if (kind === 'comment') {
-    const p = getAllPosts().find((x) => x.id === form.dataset.id);
+    const p = getAllPosts().find((x) => x.id === fid);
     if (p) await addComment(p, String(fd.get('text') || ''));
+    clearFormDrafts('comment', fid);
     form.reset();
   } else if (kind === 'message') {
     const recipient = state.profiles.find((p) => p.uid === state.activeChatUid);
     if (recipient) await sendMessage(recipient, String(fd.get('text') || ''));
+    clearFormDrafts('message', fid);
     form.reset();
   } else if (kind === 'story-reply') {
+    const u = ensureSignedIn();
+    if (!u) return;
     const txt = String(fd.get('text') || '').trim();
-    if (txt) { await emitNotif(form.dataset.owner, 'story_reply', `replied to your story: "${txt}"`, form.dataset.id); toast('Story reply sent!'); form.reset(); }
+    if (!txt) return;
+    if (form.dataset.owner === u.uid) {
+      toast('You cannot reply to your own story.');
+      return;
+    }
+    const ok = await emitNotif(form.dataset.owner, 'story_reply', `replied to your story: "${txt}"`, form.dataset.id);
+    if (ok) {
+      clearFormDrafts('story-reply', fid);
+      toast('Story reply sent!');
+      form.reset();
+    } else {
+      toast('Could not send story reply.');
+    }
   } else if (kind === 'composer') {
     const u = ensureSignedIn();
     const me = getCurrentProfile();
     if (!u || !me) return;
     const now = new Date().toISOString();
     const urlInput = document.getElementById('composer-url')?.value?.trim() || '';
-    const media = state.composerMedia || (isSafeHttps(urlInput) ? urlInput : '');
+    if (!state.composerMedia && urlInput && !isSafeHttps(urlInput)) {
+      toast('Enter a valid https:// media URL (or leave empty).');
+      return;
+    }
+    const media = state.composerMedia || urlInput;
     try {
       if (state.composerMode === 'group') {
         const name = String(fd.get('groupName') || '').trim();
@@ -2392,6 +2587,7 @@ document.addEventListener('submit', async (e) => {
         state.activeTab = type === 'reel' ? 'reels' : 'feed';
         toast('Published!');
       }
+      clearFormDrafts('composer', '');
       state.composerOpen = false;
       state.composerMedia = '';
       render();
@@ -2399,17 +2595,29 @@ document.addEventListener('submit', async (e) => {
   } else if (kind === 'edit-profile') {
     const u = ensureSignedIn();
     if (!u) return;
+    const displayName = String(fd.get('displayName') || '').trim().slice(0, 80);
+    const username = String(fd.get('username') || '').trim().toLowerCase().replace(/[^a-z0-9._]/g, '').slice(0, 40);
+    const bio = String(fd.get('bio') || '').trim().slice(0, 280);
+    const location = String(fd.get('location') || '').trim().slice(0, 80);
+    const website = String(fd.get('website') || '').trim().slice(0, 160);
+    if (!displayName) { toast('Display name cannot be empty.'); return; }
+    if (!username) { toast('Username must include letters or numbers.'); return; }
+    if (website && !/^(https:\/\/)?[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/[^ \t\r\n"<>()]*)?$/.test(website)) {
+      toast('Enter a valid website URL (e.g. https://example.com).');
+      return;
+    }
     try {
       await updateDoc(doc(db, 'profiles', u.uid), {
-        displayName: String(fd.get('displayName') || '').trim().slice(0, 80),
-        username: String(fd.get('username') || '').trim().toLowerCase().replace(/[^a-z0-9._]/g, '').slice(0, 40),
-        bio: String(fd.get('bio') || '').trim().slice(0, 280),
-        location: String(fd.get('location') || '').trim().slice(0, 80),
-        website: String(fd.get('website') || '').trim().slice(0, 160),
+        displayName,
+        username,
+        bio,
+        location,
+        website,
         avatarUrl: state.editAvatar || '',
         coverUrl: state.editCover || '',
         updatedAt: new Date().toISOString(),
       });
+      clearFormDrafts('edit-profile', '');
       state.editProfileOpen = false;
       toast('Profile saved!');
       render();
