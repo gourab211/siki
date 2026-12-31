@@ -37,6 +37,48 @@ jobs:
             "$SDKMGR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
           fi
 
+      - name: Generate real HD Reels & Audio tracks (ffmpeg)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          RAW_DIR="android/app/src/main/res/raw"
+          ASSETS="public/assets"
+          mkdir -p "$RAW_DIR"
+
+          # 4 real 1080x1920 H.264 + AAC stereo looping vertical Reels (with smooth Ken Burns zoompan)
+          ffmpeg -y -loglevel error -loop 1 -i "${ASSETS}/coast.jpg" \
+            -f lavfi -i "aevalsrc=0.12*sin(2*PI*220*t)+0.08*sin(2*PI*277.18*t)+0.06*sin(2*PI*329.63*t):s=44100:d=10" \
+            -vf "scale=1280:-1,zoompan=z='min(zoom+0.0012,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=250:s=1080x1920:fps=25,eq=contrast=1.06:saturation=1.12" \
+            -t 10 -c:v libx264 -preset fast -crf 21 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart \
+            "${RAW_DIR}/reel_coast.mp4"
+
+          ffmpeg -y -loglevel error -loop 1 -i "${ASSETS}/neon.jpg" \
+            -f lavfi -i "aevalsrc=0.14*sin(2*PI*110*t)+0.09*sin(2*PI*164.81*t)+0.05*sin(2*PI*220*t)*sin(2*PI*2*t):s=44100:d=10" \
+            -vf "scale=1280:-1,zoompan=z='1.18-0.0007*on':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=250:s=1080x1920:fps=25,eq=contrast=1.12:saturation=1.22" \
+            -t 10 -c:v libx264 -preset fast -crf 21 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart \
+            "${RAW_DIR}/reel_neon.mp4"
+
+          ffmpeg -y -loglevel error -loop 1 -i "${ASSETS}/cafe.jpg" \
+            -f lavfi -i "aevalsrc=0.11*sin(2*PI*261.63*t)+0.08*sin(2*PI*329.63*t)+0.07*sin(2*PI*392.00*t):s=44100:d=10" \
+            -vf "scale=1280:-1,zoompan=z='min(zoom+0.001,1.22)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=250:s=1080x1920:fps=25,eq=contrast=1.05:saturation=1.15" \
+            -t 10 -c:v libx264 -preset fast -crf 21 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart \
+            "${RAW_DIR}/reel_cafe.mp4"
+
+          ffmpeg -y -loglevel error -loop 1 -i "${ASSETS}/coast.jpg" -loop 1 -i "${ASSETS}/cafe.jpg" -loop 1 -i "${ASSETS}/neon.jpg" \
+            -f lavfi -i "aevalsrc=0.11*sin(2*PI*196*t)+0.08*sin(2*PI*246.94*t)+0.07*sin(2*PI*293.66*t):s=44100:d=12" \
+            -filter_complex "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,trim=duration=4,setpts=PTS-STARTPTS[v0];[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,trim=duration=4,setpts=PTS-STARTPTS[v1];[2:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,trim=duration=4,setpts=PTS-STARTPTS[v2];[v0][v1][v2]concat=n=3:v=1:a=0,fps=25[v]" \
+            -map "[v]" -map 3:a -t 12 -c:v libx264 -preset fast -crf 21 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart \
+            "${RAW_DIR}/reel_recap.mp4"
+
+          # 5 real playable stereo AAC audio tracks for Siki Camera Studio
+          ffmpeg -y -loglevel error -f lavfi -i "aevalsrc=0.16*sin(2*PI*110*t)+0.08*sin(2*PI*164.8*t):s=44100:d=15" -c:a aac -b:a 128k "${RAW_DIR}/track_shadow.m4a"
+          ffmpeg -y -loglevel error -f lavfi -i "aevalsrc=0.14*sin(2*PI*261.63*t)+0.08*sin(2*PI*329.63*t)+0.06*sin(2*PI*392*t):s=44100:d=15" -c:a aac -b:a 128k "${RAW_DIR}/track_golden.m4a"
+          ffmpeg -y -loglevel error -f lavfi -i "aevalsrc=0.13*sin(2*PI*220*t)+0.09*sin(2*PI*277.18*t)+0.06*sin(2*PI*329.63*t):s=44100:d=15" -c:a aac -b:a 128k "${RAW_DIR}/track_coastal.m4a"
+          ffmpeg -y -loglevel error -f lavfi -i "aevalsrc=0.12*sin(2*PI*146.83*t)+0.08*sin(2*PI*220*t)+0.06*sin(2*PI*293.66*t):s=44100:d=15" -c:a aac -b:a 128k "${RAW_DIR}/track_midnight.m4a"
+          ffmpeg -y -loglevel error -f lavfi -i "aevalsrc=0.13*sin(2*PI*196*t)+0.08*sin(2*PI*246.94*t)+0.06*sin(2*PI*392*t):s=44100:d=15" -c:a aac -b:a 128k "${RAW_DIR}/track_rooftop.m4a"
+
+          ls -lh "$RAW_DIR"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -56,30 +98,34 @@ jobs:
           fi
 
       - name: Prepare Siki.apk
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk Siki.apk
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Siki.apk
+          ls -lh Siki.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Siki-Android-APK
+          name: Siki-Android-APK-v2
           path: Siki.apk
           retention-days: 90
 
       - name: Publish GitHub Release with Siki.apk
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: Siki Android APK v1.1.0
+          tag_name: v2.0.0
+          name: Siki Android APK v2.0.0 (Native CameraX + ExoPlayer)
           body: |
-            Download and install **Siki.apk v1.1.0** on your Android device.
+            Download and install **Siki.apk v2.0.0** on your Android device.
 
-            ### Fixed in v1.1.0
-            - **Google Sign-In fixed**: Uses Chrome Custom Tabs (shared cookies & sessionStorage — no more "missing initial state" or blocked popup errors).
-            - **Playable Reels**: Smooth motion & real HTML5 MP4/WebM video playback, tap to play/pause, sound toggle, progress bar, timer, double-tap heart burst, Follow button, and working Reel comments modal.
+            ### New in v2.0.0 (Real Native Android App — Zero Browser Bar!)
+            - **Native SplashScreen & Material 3 UI**: Full-screen Home, Reels, Camera Studio `+`, Explore/Communities, Activity & Profile.
+            - **Real HD Video Reels (Media3 ExoPlayer)**: Vertical snap-scrolling `ViewPager2` with **4 real bundled 1080×1920 H.264/AAC `.mp4` videos** + live `https://` MP4/WebM streaming, mute/unmute, tap play/pause, double-tap heart burst, comments sheet, Follow, Repost, Save & Share.
+            - **Real CameraX Studio (`StudioActivity`)**: Live camera preview, front/back flip, flash, cancellable timer (`3s`/`10s`), live filters, 2–4 photo layout collage, Gallery picker, Templates browser, **5 real bundled `.m4a` audio tracks**, and direct publishing to Firestore.
+            - **Reliable Google Sign-In (`siki://auth` handoff)**: Authenticates securely via Chrome Custom Tab with per-request nonce verification and immediately returns you into the native Siki app.
+            - **Offline Assets**: Works immediately offline with bundled HD photos, video reels & audio tracks; syncs live to Firebase Firestore (`vibesphere-db`) when signed in.
 
             - App Name: **Siki**
-            - Package: `com.siki.app`
-            - Connects live to: https://vibesphere-902972498607.asia-southeast1.run.app
+            - Package: `com.siki.app` (`versionCode 3`, `versionName 2.0.0`)
           files: Siki.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

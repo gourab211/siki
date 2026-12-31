@@ -621,6 +621,41 @@ function ensureSignedIn() {
   return null;
 }
 
+const urlParams = new URLSearchParams(window.location.search);
+const isNativeAuthFlow = urlParams.get('nativeAuth') === '1';
+const nativeAuthState = urlParams.get('nativeState') || '';
+let nativeAuthReturnUrl = '';
+
+async function buildNativeAuthUrl(user) {
+  const idToken = await user.getIdToken(true);
+  const refreshToken = user.refreshToken || '';
+  const frag = new URLSearchParams({
+    idToken,
+    refreshToken,
+    uid: user.uid || '',
+    name: user.displayName || 'Siki Member',
+    email: user.email || '',
+    photo: user.photoURL || '',
+    state: nativeAuthState,
+  });
+  return `siki://auth#${frag.toString()}`;
+}
+
+async function completeNativeAuthIfNeeded(user) {
+  if (!isNativeAuthFlow || !user) return;
+  try {
+    nativeAuthReturnUrl = await buildNativeAuthUrl(user);
+    state.signInOpen = true;
+    state.authError = '';
+    render();
+    window.location.href = nativeAuthReturnUrl;
+  } catch (err) {
+    state.authError = err?.message || 'Could not return to Siki app.';
+    state.signInOpen = true;
+    render();
+  }
+}
+
 async function doGoogleSignIn() {
   if (window.location.hostname === '127.0.0.1') {
     window.location.replace(normalizeLocalhostUrl());
@@ -628,9 +663,17 @@ async function doGoogleSignIn() {
   }
   state.authError = '';
   try {
+    if (isNativeAuthFlow && auth.currentUser) {
+      await completeNativeAuthIfNeeded(auth.currentUser);
+      return;
+    }
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
     const res = await signInWithPopup(auth, provider);
+    if (isNativeAuthFlow) {
+      await completeNativeAuthIfNeeded(res.user);
+      return;
+    }
     state.signInOpen = false;
     toast(`Welcome, ${(res.user.displayName || 'friend').split(' ')[0]}!`);
   } catch (err) {
@@ -1972,9 +2015,11 @@ function renderModals() {
         <div class="relative w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
           <button data-action="close-signin" class="absolute right-4 top-4 text-slate-400">✕</button>
           <img src="/assets/siki-icon.jpg" alt="Siki" class="mx-auto h-16 w-16 rounded-2xl object-cover shadow-lg ring-2 ring-indigo-500/30" />
-          <h2 class="mt-4 font-display text-xl font-extrabold">Join Siki</h2>
-          <p class="mt-1.5 text-xs text-slate-500">Sign in with Google for Stories, Camera Studio, Templates, Reels, Groups & live Chat.</p>
-          <button data-action="google-signin" class="mt-5 w-full rounded-2xl bg-slate-900 py-3 text-sm font-bold text-white dark:bg-white dark:text-slate-900">Sign in with Google</button>
+          <h2 class="mt-4 font-display text-xl font-extrabold">${isNativeAuthFlow ? 'Sign in to Siki App' : 'Join Siki'}</h2>
+          <p class="mt-1.5 text-xs text-slate-500">${nativeAuthReturnUrl ? 'Signed in! Tap below if Siki app did not open automatically.' : 'Sign in with Google for Stories, Camera Studio, Templates, Reels, Groups & live Chat.'}</p>
+          ${nativeAuthReturnUrl
+            ? `<a href="${esc(nativeAuthReturnUrl)}" class="mt-5 block w-full rounded-2xl bg-gradient-to-r from-indigo-600 to-fuchsia-600 py-3 text-sm font-bold text-white shadow-lg">Return to Siki App →</a>`
+            : `<button data-action="google-signin" class="mt-5 w-full rounded-2xl bg-slate-900 py-3 text-sm font-bold text-white dark:bg-white dark:text-slate-900">${isNativeAuthFlow && auth.currentUser ? 'Continue to Siki App →' : 'Sign in with Google'}</button>`}
           ${(state.showBrowserLink || isAndroidWv) ? `<a href="${esc(normalizeLocalhostUrl())}" target="_blank" rel="noopener noreferrer" class="mt-3 inline-block text-xs font-semibold text-blue-500 hover:underline">Open Siki in Chrome to Sign In ↗</a>` : ''}
           ${state.authError ? `<p class="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">${esc(state.authError)}</p>` : ''}
         </div>
@@ -2625,4 +2670,5 @@ document.addEventListener('submit', async (e) => {
   }
 });
 
+if (isNativeAuthFlow) state.signInOpen = true;
 render();
