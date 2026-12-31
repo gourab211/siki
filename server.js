@@ -20,6 +20,9 @@ const MIME_TYPES = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.m4v': 'video/mp4',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
@@ -52,7 +55,7 @@ const server = http.createServer((req, res) => {
   }
 
   const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-  let filePath = path.join(publicDir, safePath === '/' ? 'index.html' : safePath);
+  const filePath = path.join(publicDir, safePath === '/' ? 'index.html' : safePath);
 
   if (!filePath.startsWith(publicDir)) {
     res.writeHead(403);
@@ -62,15 +65,40 @@ const server = http.createServer((req, res) => {
 
   if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
     const ext = path.extname(filePath).toLowerCase();
+    const stat = fs.statSync(filePath);
+    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const isMedia = ext === '.mp4' || ext === '.webm' || ext === '.m4v';
+
+    // Support HTTP Range requests for smooth video seeking & playback on mobile
+    if (isMedia && req.headers.range) {
+      const match = /bytes=(\d*)-(\d*)/.exec(req.headers.range);
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+        if (start <= end && start < stat.size) {
+          res.writeHead(206, {
+            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': end - start + 1,
+            'Content-Type': contentType,
+            'Cache-Control': 'public, max-age=86400',
+          });
+          fs.createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+
     res.writeHead(200, {
-      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.jpg' || ext === '.png' || ext === '.webp' ? 'public, max-age=86400' : 'no-cache',
+      'Content-Type': contentType,
+      'Content-Length': stat.size,
+      'Accept-Ranges': isMedia ? 'bytes' : 'none',
+      'Cache-Control': ext === '.jpg' || ext === '.png' || ext === '.webp' || isMedia ? 'public, max-age=86400' : 'no-cache',
     });
     fs.createReadStream(filePath).pipe(res);
     return;
   }
 
-  // SPA fallback
   const indexPath = path.join(publicDir, 'index.html');
   if (fs.existsSync(indexPath)) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });

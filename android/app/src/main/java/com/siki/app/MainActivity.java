@@ -1,171 +1,115 @@
 package com.siki.app;
 
-import android.annotation.SuppressLint;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Message;
-import android.view.ViewGroup;
-import android.webkit.CookieManager;
-import android.webkit.ValueCallback;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceError;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-import androidx.activity.OnBackPressedCallback;
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.browser.customtabs.CustomTabColorSchemeParams;
 import androidx.browser.customtabs.CustomTabsIntent;
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
+/**
+ * Launches Siki directly in a branded Chrome Custom Tab so that:
+ * - Google Sign-In works natively with shared Chrome sessionStorage & cookies
+ *   (no WebView "missing initial state" or popup-blocked errors).
+ * - Video Reels, Web Audio sound, and gallery/camera photo uploads run at 60fps.
+ */
 public class MainActivity extends AppCompatActivity {
     private static final String APP_URL = "https://vibesphere-902972498607.asia-southeast1.run.app";
-    private static final String APP_HOST = "vibesphere-902972498607.asia-southeast1.run.app";
+    private boolean launchedOnce = false;
 
-    private WebView webView;
-    private SwipeRefreshLayout swipeRefresh;
-    private ValueCallback<Uri[]> filePathCallback;
-    private ActivityResultLauncher<Intent> fileChooserLauncher;
-
-    @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        fileChooserLauncher = registerForActivityResult(
-            new ActivityResultContracts.StartActivityForResult(),
-            result -> {
-                if (filePathCallback == null) return;
-                Uri[] uris = null;
-                if (result.getResultCode() == RESULT_OK && result.getData() != null) {
-                    if (result.getData().getData() != null) {
-                        uris = new Uri[]{ result.getData().getData() };
-                    }
-                }
-                filePathCallback.onReceiveValue(uris);
-                filePathCallback = null;
-            }
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setBackgroundColor(Color.parseColor("#090d16"));
+        int pad = dp(32);
+        root.setPadding(pad, pad, pad, pad);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.mipmap.ic_launcher_round);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(96), dp(96));
+        iconLp.bottomMargin = dp(18);
+        root.addView(icon, iconLp);
+
+        TextView title = new TextView(this);
+        title.setText("Siki");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(30f);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setGravity(Gravity.CENTER);
+        root.addView(title);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Feed · Stories · Reels · Groups · Chat");
+        subtitle.setTextColor(Color.parseColor("#94a3b8"));
+        subtitle.setTextSize(14f);
+        subtitle.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
         );
+        subLp.topMargin = dp(6);
+        subLp.bottomMargin = dp(28);
+        root.addView(subtitle, subLp);
 
-        swipeRefresh = new SwipeRefreshLayout(this);
-        swipeRefresh.setColorSchemeColors(Color.parseColor("#4f46e5"), Color.parseColor("#ec4899"));
-        swipeRefresh.setLayoutParams(new ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ));
+        Button openBtn = new Button(this);
+        openBtn.setText("Open Siki");
+        openBtn.setAllCaps(false);
+        openBtn.setTextColor(Color.WHITE);
+        openBtn.setTextSize(16f);
+        openBtn.setTypeface(null, Typeface.BOLD);
+        openBtn.setBackgroundColor(Color.parseColor("#4f46e5"));
+        int btnPadH = dp(36);
+        int btnPadV = dp(14);
+        openBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
+        openBtn.setOnClickListener(v -> launchSiki());
+        root.addView(openBtn);
 
-        webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#090d16"));
-        swipeRefresh.addView(webView);
-        setContentView(swipeRefresh);
+        TextView hint = new TextView(this);
+        hint.setText("Google Sign-In & Reels open smoothly in Chrome.");
+        hint.setTextColor(Color.parseColor("#64748b"));
+        hint.setTextSize(12f);
+        hint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        hintLp.topMargin = dp(18);
+        root.addView(hint, hintLp);
 
-        WebSettings settings = webView.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true);
-        settings.setLoadWithOverviewMode(true);
-        settings.setUseWideViewPort(true);
-        settings.setSupportZoom(false);
-        settings.setBuiltInZoomControls(false);
-        settings.setMediaPlaybackRequiresUserGesture(false);
-        settings.setSupportMultipleWindows(true);
-        settings.setJavaScriptCanOpenWindowsAutomatically(true);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        setContentView(root);
 
-        CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
-
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                String host = uri.getHost();
-                if (host != null && (host.equals(APP_HOST)
-                    || host.endsWith(".firebaseapp.com")
-                    || host.endsWith(".run.app"))) {
-                    return false;
-                }
-                openExternal(uri);
-                return true;
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                swipeRefresh.setRefreshing(false);
-            }
-
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) {
-                    swipeRefresh.setRefreshing(false);
-                }
-            }
-        });
-
-        webView.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
-                if (filePathCallback != null) {
-                    filePathCallback.onReceiveValue(null);
-                }
-                filePathCallback = callback;
-                try {
-                    Intent intent = params.createIntent();
-                    fileChooserLauncher.launch(intent);
-                    return true;
-                } catch (Exception e) {
-                    filePathCallback = null;
-                    return false;
-                }
-            }
-
-            @Override
-            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                WebView tempView = new WebView(MainActivity.this);
-                tempView.setWebViewClient(new WebViewClient() {
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
-                        openExternal(request.getUrl());
-                        v.destroy();
-                        return true;
-                    }
-                });
-                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(tempView);
-                resultMsg.sendToTarget();
-                return true;
-            }
-        });
-
-        swipeRefresh.setOnRefreshListener(() -> webView.reload());
-
-        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
-            @Override
-            public void handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack();
-                } else {
-                    finish();
-                }
-            }
-        });
-
-        if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState);
-        } else {
-            webView.loadUrl(APP_URL);
+        if (savedInstanceState == null && !launchedOnce) {
+            launchedOnce = true;
+            launchSiki();
         }
     }
 
-    private void openExternal(Uri uri) {
+    private void launchSiki() {
+        Uri uri = Uri.parse(APP_URL);
         try {
-            CustomTabsIntent customTabsIntent = new CustomTabsIntent.Builder().build();
+            CustomTabColorSchemeParams colorParams = new CustomTabColorSchemeParams.Builder()
+                .setToolbarColor(Color.parseColor("#090d16"))
+                .setNavigationBarColor(Color.parseColor("#090d16"))
+                .build();
+
+            CustomTabsIntent customTabsIntent = new CustomTabsIntent.Builder()
+                .setDefaultColorSchemeParams(colorParams)
+                .setShowTitle(false)
+                .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                .setUrlBarHidingEnabled(true)
+                .build();
+
             customTabsIntent.launchUrl(this, uri);
         } catch (Exception e) {
             Intent intent = new Intent(Intent.ACTION_VIEW, uri);
@@ -173,9 +117,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        webView.saveState(outState);
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 }

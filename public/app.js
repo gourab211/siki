@@ -242,7 +242,96 @@ const state = {
   toastTimer: null,
   seeding: false,
   exploreModalPost: null,
+  reelMuted: true,
+  pausedReels: new Set(),
+  reelCommentPostId: null,
+  reelBurstId: null,
+  reelElapsed: {},
 };
+
+const isVideoUrl = (u) => Boolean(u && /\.(mp4|webm|m4v|mov)(\?.*)?$/i.test(u));
+
+let audioCtx = null;
+let musicInterval = null;
+function stopAmbientMusic() {
+  if (musicInterval) {
+    window.clearInterval(musicInterval);
+    musicInterval = null;
+  }
+}
+function playChordStep(step) {
+  try {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const chords = [
+      [261.63, 329.63, 392.0],
+      [220.0, 261.63, 329.63],
+      [174.61, 220.0, 261.63],
+      [196.0, 246.94, 293.66],
+    ];
+    const now = audioCtx.currentTime;
+    for (const freq of chords[step % chords.length]) {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.025, now + 0.18);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.85);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 1.9);
+    }
+  } catch (_) {}
+}
+function startAmbientMusic() {
+  stopAmbientMusic();
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) audioCtx = new AC();
+    if (audioCtx.state === 'suspended') void audioCtx.resume();
+    let step = 0;
+    playChordStep(step++);
+    musicInterval = window.setInterval(() => {
+      if (state.activeTab !== 'reels' || state.reelMuted) {
+        stopAmbientMusic();
+        return;
+      }
+      playChordStep(step++);
+    }, 1900);
+  } catch (_) {}
+}
+
+window.setInterval(() => {
+  if (state.activeTab !== 'reels') return;
+  document.querySelectorAll('[data-reel-card]').forEach((card) => {
+    const id = card.getAttribute('data-reel-card');
+    if (!id) return;
+    const vid = card.querySelector('video');
+    const bar = card.querySelector('[data-reel-progress]');
+    const timeEl = card.querySelector('[data-reel-time]');
+    if (vid) {
+      if (vid.duration && !Number.isNaN(vid.duration)) {
+        const pct = Math.min(100, (vid.currentTime / vid.duration) * 100);
+        if (bar) bar.style.width = `${pct}%`;
+        if (timeEl) timeEl.textContent = `${fmtSec(vid.currentTime)} / ${fmtSec(vid.duration)}`;
+      }
+      return;
+    }
+    if (state.pausedReels.has(id)) return;
+    const prev = state.reelElapsed[id] || 0;
+    const next = prev + 0.25 >= 15 ? 0 : prev + 0.25;
+    state.reelElapsed[id] = next;
+    if (bar) bar.style.width = `${(next / 15) * 100}%`;
+    if (timeEl) timeEl.textContent = `${fmtSec(next)} / 0:15`;
+  });
+}, 250);
+
+function fmtSec(s) {
+  const n = Math.max(0, Math.floor(s));
+  return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+}
 
 const esc = (v) =>
   String(v ?? '')
@@ -941,8 +1030,10 @@ function renderPostCard(post) {
         </div>
         ${safeMedia(post.mediaUrl) ? `
           <div data-action="dbl-like" data-id="${esc(post.id)}" class="relative cursor-pointer select-none overflow-hidden bg-slate-100 dark:bg-slate-900 ${post.type === 'reel' ? 'aspect-[4/5] max-h-[520px]' : 'max-h-[520px]'} w-full">
-            <img src="${esc(safeMedia(post.mediaUrl))}" alt="${esc(post.caption.slice(0, 60))}" class="h-full w-full object-cover" loading="lazy" />
-            ${post.type === 'reel' ? `<div class="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/75 via-black/20 to-transparent px-4 pb-3 pt-10 text-white"><span class="rounded-full bg-black/40 px-3 py-1 text-xs font-medium backdrop-blur">♪ ${esc(post.audioLabel || 'Original Audio')}</span><span class="rounded-full bg-white/20 px-2.5 py-1 text-[11px] font-semibold backdrop-blur">▶ Reel</span></div>` : ''}
+            ${isVideoUrl(post.mediaUrl)
+              ? `<video src="${esc(safeMedia(post.mediaUrl))}" class="h-full w-full object-cover" playsinline loop muted controls preload="metadata"></video>`
+              : `<img src="${esc(safeMedia(post.mediaUrl))}" alt="${esc(post.caption.slice(0, 60))}" class="h-full w-full object-cover ${post.type === 'reel' ? 'reel-motion-a' : ''}" loading="lazy" />`}
+            ${post.type === 'reel' ? `<div class="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/75 via-black/20 to-transparent px-4 pb-3 pt-10 text-white"><span class="rounded-full bg-black/40 px-3 py-1 text-xs font-medium backdrop-blur">♪ ${esc(post.audioLabel || 'Original Audio')}</span><button type="button" data-action="nav" data-tab="reels" class="pointer-events-auto rounded-full bg-white/25 px-3 py-1 text-[11px] font-semibold backdrop-blur hover:bg-white/40">▶ Watch Reel</button></div>` : ''}
           </div>
         ` : ''}
       `}
@@ -1070,29 +1161,64 @@ function renderMainContent() {
         <div class="flex items-center justify-between">
           <div>
             <h2 class="font-display text-xl font-bold">Reels</h2>
-            <p class="text-xs text-slate-500">Short-form visual moments from creators & friends</p>
+            <p class="text-xs text-slate-500">Tap to play/pause · Double-tap to like · Tap 🔇 for sound</p>
           </div>
           <button data-action="open-composer" data-mode="reel" class="rounded-full bg-gradient-to-r from-pink-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white shadow-sm">+ New Reel</button>
         </div>
-        <div class="mx-auto flex max-w-[410px] flex-col gap-6">
-          ${list.map((r) => {
+        <div class="mx-auto flex max-w-[420px] flex-col gap-6 snap-y snap-mandatory">
+          ${list.map((r, idx) => {
             const rs = reactionsFor(r.id);
             const liked = state.user && rs.some((x) => x.ownerId === state.user.uid);
             const cs = commentsFor(r.id);
+            const paused = state.pausedReels.has(r.id);
+            const hasVideo = isVideoUrl(r.mediaUrl);
+            const isFollowing = fSet.has(r.ownerId);
+            const elapsed = state.reelElapsed[r.id] || 0;
+            const pct = Math.min(100, (elapsed / 15) * 100);
+            const motionCls = idx % 2 === 0 ? 'reel-motion-a' : 'reel-motion-b';
             return `
-              <div class="relative aspect-[9/14] overflow-hidden rounded-3xl bg-slate-950 shadow-xl">
-                ${safeMedia(r.mediaUrl) ? `<img src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover" />` : `<div class="h-full w-full" style="background:${esc(safeGrad(r.bgGradient))}"></div>`}
-                <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/25 via-transparent to-black/80"></div>
-                <div class="absolute right-3 bottom-20 flex flex-col items-center gap-4 text-white">
-                  <button data-action="pick-react" data-id="${esc(r.id)}" data-type="love" class="flex flex-col items-center gap-1"><span class="flex h-11 w-11 items-center justify-center rounded-full bg-black/40 text-xl backdrop-blur">${liked ? '❤️' : '🤍'}</span><span class="text-[11px] font-semibold">${rs.length}</span></button>
-                  <button data-action="toggle-comments" data-id="${esc(r.id)}" class="flex flex-col items-center gap-1"><span class="flex h-11 w-11 items-center justify-center rounded-full bg-black/40 text-lg backdrop-blur">💬</span><span class="text-[11px] font-semibold">${cs.length}</span></button>
-                  <button data-action="bookmark-post" data-id="${esc(r.id)}" class="flex h-11 w-11 items-center justify-center rounded-full bg-black/40 text-lg backdrop-blur">${isBookmarked(r.id) ? '🔖' : '📑'}</button>
-                  <button data-action="share-post" data-id="${esc(r.id)}" class="flex h-11 w-11 items-center justify-center rounded-full bg-black/40 text-lg backdrop-blur">↗</button>
+              <div data-reel-card="${esc(r.id)}" class="snap-center relative aspect-[9/15] w-full overflow-hidden rounded-3xl bg-slate-950 shadow-2xl select-none">
+                <div data-action="reel-tap" data-id="${esc(r.id)}" class="absolute inset-0 cursor-pointer overflow-hidden">
+                  ${hasVideo
+                    ? `<video src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover" playsinline loop ${paused ? '' : 'autoplay'} ${state.reelMuted ? 'muted' : ''}></video>`
+                    : safeMedia(r.mediaUrl)
+                      ? `<img src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover ${motionCls} ${paused ? 'reel-paused' : ''}" />`
+                      : `<div class="h-full w-full ${motionCls} ${paused ? 'reel-paused' : ''}" style="background:${esc(safeGrad(r.bgGradient))}"></div>`}
+                  <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/85"></div>
+                  ${paused ? `<div class="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex h-16 w-16 items-center justify-center rounded-full bg-black/55 text-2xl text-white backdrop-blur shadow-xl">▶</div>` : ''}
+                  ${state.reelBurstId === r.id ? `<div class="animate-heart-pop pointer-events-none absolute left-1/2 top-1/2 text-7xl drop-shadow-2xl">❤️</div>` : ''}
                 </div>
-                <div class="absolute inset-x-4 bottom-5 pr-16 text-white">
-                  <div class="flex items-center gap-2.5">${avatarHtml(r.authorName, r.authorAvatar, 'sm')}<span class="text-sm font-bold">${esc(r.authorName)}</span></div>
-                  <p class="mt-2.5 line-clamp-3 text-sm leading-snug">${esc(r.caption)}</p>
-                  <span class="mt-2 inline-block rounded-full bg-black/40 px-3 py-1 text-[11px] backdrop-blur">♪ ${esc(r.audioLabel || 'Original Audio')}</span>
+
+                <div class="absolute inset-x-4 top-4 z-10 flex items-center justify-between">
+                  <span class="rounded-full bg-black/45 px-3 py-1 text-[11px] font-bold text-white backdrop-blur">${paused ? '❚❚ Paused' : '▶ Playing'}</span>
+                  <button data-action="reel-toggle-mute" class="flex h-9 w-9 items-center justify-center rounded-full bg-black/45 text-base text-white backdrop-blur hover:bg-black/65" title="Toggle sound">${state.reelMuted ? '🔇' : '🔊'}</button>
+                </div>
+
+                <div class="absolute right-3 bottom-24 z-10 flex flex-col items-center gap-4 text-white">
+                  <button data-action="pick-react" data-id="${esc(r.id)}" data-type="love" class="flex flex-col items-center gap-1"><span class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-xl backdrop-blur hover:bg-black/65">${liked ? '❤️' : '🤍'}</span><span class="text-[11px] font-semibold">${rs.length}</span></button>
+                  <button data-action="open-reel-comments" data-id="${esc(r.id)}" class="flex flex-col items-center gap-1"><span class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur hover:bg-black/65">💬</span><span class="text-[11px] font-semibold">${cs.length}</span></button>
+                  <button data-action="bookmark-post" data-id="${esc(r.id)}" class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur hover:bg-black/65">${isBookmarked(r.id) ? '🔖' : '📑'}</button>
+                  <button data-action="share-post" data-id="${esc(r.id)}" class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur hover:bg-black/65">↗</button>
+                </div>
+
+                <div class="absolute inset-x-4 bottom-7 z-10 pr-16 text-white">
+                  <div class="flex items-center gap-2.5">
+                    ${avatarHtml(r.authorName, r.authorAvatar, 'sm')}
+                    <span class="text-sm font-bold">${esc(r.authorName)}</span>
+                    ${!r.isSample && (!state.user || state.user.uid !== r.ownerId) ? `<button data-action="toggle-follow" data-uid="${esc(r.ownerId)}" data-name="${esc(r.authorName)}" class="rounded-full px-2.5 py-0.5 text-[11px] font-bold ${isFollowing ? 'bg-white/25 text-white' : 'bg-white text-slate-900'}">${isFollowing ? 'Following' : 'Follow'}</button>` : ''}
+                  </div>
+                  <p class="mt-2 line-clamp-3 text-sm leading-snug text-white/95">${esc(r.caption)}</p>
+                  <div class="mt-2.5 flex items-center gap-2">
+                    <span class="inline-flex max-w-[75%] items-center gap-1.5 rounded-full bg-black/45 px-3 py-1 text-[11px] backdrop-blur">
+                      <span class="inline-block ${paused ? '' : 'animate-spin-slow'}">💿</span>
+                      <span class="truncate">${esc(r.audioLabel || 'Original Audio')}</span>
+                    </span>
+                    <span data-reel-time class="text-[11px] font-semibold text-white/80">${fmtSec(elapsed)} / 0:15</span>
+                  </div>
+                </div>
+
+                <div class="absolute inset-x-3 bottom-3 z-10 h-1 overflow-hidden rounded-full bg-white/30">
+                  <div data-reel-progress class="h-full rounded-full bg-gradient-to-r from-pink-500 via-fuchsia-500 to-indigo-400 transition-all duration-200" style="width:${pct}%"></div>
                 </div>
               </div>
             `;
@@ -1335,7 +1461,7 @@ function renderModals() {
               <div class="space-y-2">
                 <div class="flex flex-wrap gap-2">
                   <label class="cursor-pointer rounded-xl border border-dashed border-slate-300 px-3 py-2 text-xs font-semibold hover:border-blue-500 dark:border-slate-700">📷 Upload Photo<input id="composer-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label>
-                  <input id="composer-url" type="url" placeholder="Or paste https:// image URL..." class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+                  <input id="composer-url" type="url" placeholder="${state.composerMode === 'reel' ? 'Paste https:// .mp4/.webm video or image URL...' : 'Or paste https:// image URL...'}" class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
                 </div>
                 ${state.composerMedia ? `<div class="relative overflow-hidden rounded-2xl"><img src="${esc(state.composerMedia)}" class="max-h-48 w-full object-cover" /><button type="button" data-action="clear-composer-media" class="absolute right-2 top-2 rounded-full bg-black/60 px-2 py-1 text-xs text-white">✕</button></div>` : ''}
               </div>
@@ -1405,7 +1531,43 @@ function renderModals() {
     `;
   }
 
+  if (state.reelCommentPostId) {
+    const rp = getAllPosts().find((x) => x.id === state.reelCommentPostId);
+    if (rp) {
+      const rcs = commentsFor(rp.id);
+      html += `
+        <div data-action="close-reel-comments" class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-3 sm:items-center backdrop-blur-sm">
+          <div class="flex max-h-[75vh] w-full max-w-md flex-col rounded-3xl bg-white shadow-2xl dark:bg-[#111827]" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
+              <h3 class="text-sm font-bold">Reel Comments (${rcs.length})</h3>
+              <button data-action="close-reel-comments" class="rounded-full px-2 py-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+            </div>
+            <div class="flex-1 space-y-3 overflow-y-auto p-4">
+              ${rcs.length === 0 ? `<p class="py-8 text-center text-xs text-slate-500">No comments yet. Be the first!</p>` : rcs.map((c) => `
+                <div class="flex items-start gap-2.5">
+                  ${avatarHtml(c.authorName, c.authorAvatar, 'xs')}
+                  <div class="min-w-0 flex-1 rounded-2xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-bold">${esc(c.authorName)}</span>
+                      <span class="text-[10px] text-slate-400">${esc(relTime(c.createdAt))}</span>
+                    </div>
+                    <p class="mt-0.5 text-slate-700 dark:text-slate-300">${esc(c.text)}</p>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+            <form data-form="comment" data-id="${esc(rp.id)}" class="flex items-center gap-2 border-t border-slate-100 p-3 dark:border-slate-800">
+              <input name="text" type="text" maxlength="1000" placeholder="Add a comment..." class="flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+              <button type="submit" class="rounded-full bg-gradient-to-tr from-pink-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white">Send</button>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+  }
+
   if (state.signInOpen) {
+    const isAndroidWv = /; wv\)/i.test(navigator.userAgent || '');
     html += `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
         <div class="relative w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
@@ -1414,7 +1576,7 @@ function renderModals() {
           <h2 class="mt-4 font-display text-xl font-extrabold">Join Siki</h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-500">Sign in with Google to share posts, stories & reels, react, comment, follow friends, join groups, and chat live.</p>
           <button data-action="google-signin" class="mt-5 w-full rounded-2xl bg-slate-900 py-3 text-sm font-bold text-white dark:bg-white dark:text-slate-900">Sign in with Google</button>
-          ${state.showBrowserLink ? `<a href="${esc(normalizeLocalhostUrl())}" target="_blank" rel="noopener noreferrer" class="mt-3 inline-block text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">Open in Browser to Sign In ↗</a>` : ''}
+          ${(state.showBrowserLink || isAndroidWv) ? `<a href="${esc(normalizeLocalhostUrl())}" target="_blank" rel="noopener noreferrer" class="mt-3 inline-block text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">Open Siki in Chrome to Sign In ↗</a>` : ''}
           ${state.authError ? `<p class="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">${esc(state.authError)}</p>` : ''}
         </div>
       </div>
@@ -1556,6 +1718,46 @@ document.addEventListener('click', async (e) => {
   if (act === 'nav') {
     if (btn.dataset.tab === 'profile') state.viewedProfileUid = state.user?.uid || null;
     state.activeTab = btn.dataset.tab;
+    if (state.activeTab !== 'reels') stopAmbientMusic();
+    else if (!state.reelMuted) startAmbientMusic();
+    render();
+  } else if (act === 'reel-tap') {
+    const id = btn.dataset.id;
+    const now = Date.now();
+    if (now - lastTap < 300) {
+      lastTap = 0;
+      state.pausedReels.delete(id);
+      state.reelBurstId = id;
+      const p = getAllPosts().find((x) => x.id === id);
+      if (p) void reactToPost(p, 'love');
+      window.setTimeout(() => {
+        if (state.reelBurstId === id) {
+          state.reelBurstId = null;
+          render();
+        }
+      }, 900);
+      render();
+    } else {
+      lastTap = now;
+      if (state.pausedReels.has(id)) {
+        state.pausedReels.delete(id);
+        if (!state.reelMuted) startAmbientMusic();
+      } else {
+        state.pausedReels.add(id);
+        stopAmbientMusic();
+      }
+      render();
+    }
+  } else if (act === 'reel-toggle-mute') {
+    state.reelMuted = !state.reelMuted;
+    if (state.reelMuted) stopAmbientMusic();
+    else startAmbientMusic();
+    render();
+  } else if (act === 'open-reel-comments') {
+    state.reelCommentPostId = btn.dataset.id;
+    render();
+  } else if (act === 'close-reel-comments') {
+    state.reelCommentPostId = null;
     render();
   } else if (act === 'toggle-theme') {
     state.darkMode = !state.darkMode;

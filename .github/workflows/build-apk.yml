@@ -68,14 +68,17 @@ jobs:
       - name: Publish GitHub Release with Siki.apk
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Siki Android APK v1.0.0
+          tag_name: v1.1.0
+          name: Siki Android APK v1.1.0
           body: |
-            Download and install **Siki.apk** on your Android device.
+            Download and install **Siki.apk v1.1.0** on your Android device.
+
+            ### Fixed in v1.1.0
+            - **Google Sign-In fixed**: Uses Chrome Custom Tabs (shared cookies & sessionStorage — no more "missing initial state" or blocked popup errors).
+            - **Playable Reels**: Smooth motion & real HTML5 MP4/WebM video playback, tap to play/pause, sound toggle, progress bar, timer, double-tap heart burst, Follow button, and working Reel comments modal.
 
             - App Name: **Siki**
             - Package: `com.siki.app`
-            - Icon: Custom Siki launcher icon
             - Connects live to: https://vibesphere-902972498607.asia-southeast1.run.app
           files: Siki.apk
         env:
