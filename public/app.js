@@ -19,6 +19,18 @@ import {
   updateDoc,
   where,
 } from 'https://www.gstatic.com/firebasejs/11.4.0/firebase-firestore.js';
+import {
+  AUDIO_TRACKS,
+  GREEN_SCREEN_BGS,
+  STUDIO_EFFECTS,
+  STUDIO_STICKERS,
+  TEMPLATES,
+  bakeStudioImage,
+  loadSavedTemplateIds,
+  persistSavedTemplateIds,
+  playTrackPreview,
+  stopTrackPreview,
+} from './studio.js';
 
 const GRADIENT_PRESETS = [
   { id: 'sunset', label: 'Sunset', css: 'linear-gradient(135deg, #f97316 0%, #ec4899 55%, #8b5cf6 100%)' },
@@ -49,6 +61,8 @@ const SAMPLE_POSTS = [
     type: 'photo',
     caption: 'Golden hour coffee catch-ups hit differently when the whole squad is finally in one city again ☕✨ #weekend #friends #rooftop #coffee',
     mediaUrl: '/assets/cafe.jpg',
+    carousel: ['/assets/cafe.jpg', '/assets/coast.jpg', '/assets/neon.jpg'],
+    audioLabel: 'Golden Hour Vibes · Siki Originals',
     location: 'Bandra Rooftop, Mumbai',
     tags: ['weekend', 'friends', 'rooftop', 'coffee'],
     isPublic: true,
@@ -63,7 +77,7 @@ const SAMPLE_POSTS = [
     authorUsername: 'meera.wanders',
     authorAvatar: '',
     type: 'reel',
-    caption: 'Chasing sunrise curves along the coast — breathe it in 🌊🚗 #travel #roadtrip #reels #sunrise',
+    caption: 'Chasing sunrise curves along the coast — turn the sound up and breathe it in 🌊🚗 #travel #roadtrip #reels #sunrise',
     mediaUrl: '/assets/coast.jpg',
     audioLabel: 'Coastal Drift · Original Audio',
     location: 'Highway 1 Vista',
@@ -95,9 +109,10 @@ const SAMPLE_POSTS = [
     authorName: 'Zoya Khan',
     authorUsername: 'zoyanights',
     authorAvatar: '',
-    type: 'photo',
+    type: 'reel',
     caption: 'After-rain street lights and reflections turning the market into cinema 🌃📸 #streetphotography #nightlights #neon',
     mediaUrl: '/assets/neon.jpg',
+    audioLabel: 'Shadow Bass King · Siki Beats',
     location: 'Night Market Lane',
     tags: ['streetphotography', 'nightlights', 'neon'],
     isPublic: true,
@@ -116,6 +131,7 @@ const SAMPLE_STORIES = [
     authorAvatar: '',
     caption: 'Rooftop vibes all evening ☕🌇',
     mediaUrl: '/assets/cafe.jpg',
+    isLive: true,
     isPublic: true,
     createdAt: new Date(Date.now() - 1000 * 60 * 30).toISOString(),
     isSample: true,
@@ -204,7 +220,8 @@ const state = {
   exploreQuery: '',
   friendsFilter: 'all',
   groupCategory: 'All',
-  darkMode: window.localStorage.getItem('vs-theme') === 'dark',
+  reelsFilter: 'all', // 'all' | 'friends'
+  darkMode: window.localStorage.getItem('vs-theme') !== 'light',
   publicPosts: [],
   myPosts: [],
   publicStories: [],
@@ -222,6 +239,7 @@ const state = {
   notifications: [],
   openComments: new Set(),
   openPickerPostId: null,
+  carouselIdx: {},
   composerOpen: false,
   composerMode: 'post',
   composerPostStyle: 'photo',
@@ -247,92 +265,41 @@ const state = {
   reelCommentPostId: null,
   reelBurstId: null,
   reelElapsed: {},
+  // Siki Studio (Story / Reel Camera, Templates & Editor)
+  studioOpen: false,
+  studioScreen: 'camera', // 'camera' | 'editor'
+  studioTab: 'story', // 'story' | 'reel' | 'templates'
+  templatesSubTab: 'browse', // 'browse' | 'saved'
+  savedTemplates: loadSavedTemplateIds(),
+  studioFacing: 'environment',
+  studioFlash: false,
+  studioSpeed: '1×',
+  studioTimerSec: 0,
+  studioCountdown: 0,
+  studioReelLength: 15,
+  studioCreateTextMode: false,
+  studioBoomerang: false,
+  studioLayoutMode: false,
+  studioLayoutImages: [],
+  studioTouchUp: false,
+  studioGreenBgId: 'none',
+  studioEffectId: 'normal',
+  studioAudioId: 'shadow-bass',
+  studioFrameOn: false,
+  studioOverlayText: '',
+  studioStickers: [],
+  studioCaption: '',
+  studioMedia: '',
+  studioGradient: GRADIENT_PRESETS[0].css,
+  studioSheet: null, // null | 'audio' | 'effects' | 'stickers' | 'green'
+  studioPublishing: false,
+  cameraActive: false,
 };
 
+let cameraStream = null;
+let lastTap = 0;
+
 const isVideoUrl = (u) => Boolean(u && /\.(mp4|webm|m4v|mov)(\?.*)?$/i.test(u));
-
-let audioCtx = null;
-let musicInterval = null;
-function stopAmbientMusic() {
-  if (musicInterval) {
-    window.clearInterval(musicInterval);
-    musicInterval = null;
-  }
-}
-function playChordStep(step) {
-  try {
-    if (!audioCtx || audioCtx.state !== 'running') return;
-    const chords = [
-      [261.63, 329.63, 392.0],
-      [220.0, 261.63, 329.63],
-      [174.61, 220.0, 261.63],
-      [196.0, 246.94, 293.66],
-    ];
-    const now = audioCtx.currentTime;
-    for (const freq of chords[step % chords.length]) {
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.exponentialRampToValueAtTime(0.025, now + 0.18);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.85);
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-      osc.start(now);
-      osc.stop(now + 1.9);
-    }
-  } catch (_) {}
-}
-function startAmbientMusic() {
-  stopAmbientMusic();
-  try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    if (!audioCtx) audioCtx = new AC();
-    if (audioCtx.state === 'suspended') void audioCtx.resume();
-    let step = 0;
-    playChordStep(step++);
-    musicInterval = window.setInterval(() => {
-      if (state.activeTab !== 'reels' || state.reelMuted) {
-        stopAmbientMusic();
-        return;
-      }
-      playChordStep(step++);
-    }, 1900);
-  } catch (_) {}
-}
-
-window.setInterval(() => {
-  if (state.activeTab !== 'reels') return;
-  document.querySelectorAll('[data-reel-card]').forEach((card) => {
-    const id = card.getAttribute('data-reel-card');
-    if (!id) return;
-    const vid = card.querySelector('video');
-    const bar = card.querySelector('[data-reel-progress]');
-    const timeEl = card.querySelector('[data-reel-time]');
-    if (vid) {
-      if (vid.duration && !Number.isNaN(vid.duration)) {
-        const pct = Math.min(100, (vid.currentTime / vid.duration) * 100);
-        if (bar) bar.style.width = `${pct}%`;
-        if (timeEl) timeEl.textContent = `${fmtSec(vid.currentTime)} / ${fmtSec(vid.duration)}`;
-      }
-      return;
-    }
-    if (state.pausedReels.has(id)) return;
-    const prev = state.reelElapsed[id] || 0;
-    const next = prev + 0.25 >= 15 ? 0 : prev + 0.25;
-    state.reelElapsed[id] = next;
-    if (bar) bar.style.width = `${(next / 15) * 100}%`;
-    if (timeEl) timeEl.textContent = `${fmtSec(next)} / 0:15`;
-  });
-}, 250);
-
-function fmtSec(s) {
-  const n = Math.max(0, Math.floor(s));
-  return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
-}
-
 const esc = (v) =>
   String(v ?? '')
     .replace(/&/g, '&amp;')
@@ -340,7 +307,6 @@ const esc = (v) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-
 const isSafeAsset = (u) => /^\/assets\/[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$/.test(u);
 const isSafeHttps = (u) => /^https:\/\/[^ \t\r\n"<>()]+$/i.test(u);
 const isSafeDataImg = (u) => /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u);
@@ -361,14 +327,9 @@ const relTime = (iso) => {
   if (s < 604800) return `${Math.floor(s / 86400)}d`;
   return new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 };
-
-const extractTags = (txt) =>
-  Array.from(new Set((String(txt).match(/#([a-zA-Z0-9_]{2,24})/g) || []).map((t) => t.slice(1).toLowerCase()))).slice(0, 10);
-
-const slugUser = (name, uid) =>
-  (String(name || 'member').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 18) || 'member') +
-  String(uid || '').slice(0, 4).toLowerCase();
-
+const fmtSec = (s) => `${Math.floor(Math.max(0, Math.floor(s)) / 60)}:${String(Math.max(0, Math.floor(s)) % 60).padStart(2, '0')}`;
+const extractTags = (txt) => Array.from(new Set((String(txt).match(/#([a-zA-Z0-9_]{2,24})/g) || []).map((t) => t.slice(1).toLowerCase()))).slice(0, 10);
+const slugUser = (name, uid) => (String(name || 'member').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 18) || 'member') + String(uid || '').slice(0, 4).toLowerCase();
 const initials = (name) => {
   const p = String(name || 'U').trim().split(/\s+/);
   return p.length >= 2 ? (p[0][0] + p[1][0]).toUpperCase() : (p[0] || 'U').slice(0, 2).toUpperCase();
@@ -383,12 +344,12 @@ const AV_GRADS = [
   'from-indigo-600 to-sky-500',
 ];
 
-function avatarHtml(name, src, size = 'md', ring = false) {
+function avatarHtml(name, src, size = 'md', ring = false, closeFriends = false) {
   const sz = {
     xs: 'h-7 w-7 text-[10px]',
     sm: 'h-9 w-9 text-xs',
     md: 'h-11 w-11 text-sm',
-    lg: 'h-14 w-14 text-base',
+    lg: 'h-16 w-16 text-base',
     xl: 'h-24 w-24 text-2xl',
   }[size] || 'h-11 w-11 text-sm';
   let h = 0;
@@ -397,8 +358,9 @@ function avatarHtml(name, src, size = 'md', ring = false) {
   const inner = ok
     ? `<img src="${esc(ok)}" alt="${esc(name)}" class="${sz} rounded-full object-cover" referrerpolicy="no-referrer" />`
     : `<div class="${sz} flex shrink-0 items-center justify-center rounded-full bg-gradient-to-br ${AV_GRADS[Math.abs(h)]} font-bold text-white shadow-inner">${esc(initials(name))}</div>`;
-  if (!ring) return inner;
-  return `<div class="story-ring inline-flex shrink-0 rounded-full p-[2.5px]"><div class="rounded-full bg-white p-[2px] dark:bg-[#090d16]">${inner}</div></div>`;
+  if (!ring && !closeFriends) return inner;
+  const ringCls = closeFriends ? 'bg-emerald-500' : 'story-ring';
+  return `<div class="${ringCls} inline-flex shrink-0 rounded-full p-[2.5px]"><div class="rounded-full bg-white p-[2px] dark:bg-[#090d16]">${inner}</div></div>`;
 }
 
 function toast(msg) {
@@ -457,10 +419,113 @@ async function compressImage(file, maxDim = 900, maxLen = 440000) {
   return out;
 }
 
+// Camera stream lifecycle
+function stopCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((t) => t.stop());
+    cameraStream = null;
+  }
+  state.cameraActive = false;
+}
+
+async function startCamera() {
+  stopCamera();
+  if (!navigator.mediaDevices?.getUserMedia) return;
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: state.studioFacing, width: { ideal: 720 }, height: { ideal: 1280 } },
+      audio: false,
+    });
+    state.cameraActive = true;
+    const vid = document.getElementById('studio-camera-video');
+    if (vid) {
+      vid.srcObject = cameraStream;
+      await vid.play().catch(() => {});
+    }
+  } catch (_) {
+    state.cameraActive = false;
+  }
+}
+
+function captureCameraFrame() {
+  const vid = document.getElementById('studio-camera-video');
+  if (vid && cameraStream && vid.videoWidth > 0) {
+    const c = document.createElement('canvas');
+    c.width = 720;
+    c.height = 1280;
+    const ctx = c.getContext('2d');
+    const ir = vid.videoWidth / vid.videoHeight;
+    const tr = c.width / c.height;
+    let sx = 0, sy = 0, sw = vid.videoWidth, sh = vid.videoHeight;
+    if (ir > tr) { sw = vid.videoHeight * tr; sx = (vid.videoWidth - sw) / 2; }
+    else { sh = vid.videoWidth / tr; sy = (vid.videoHeight - sh) / 2; }
+    ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.8);
+  }
+  return '';
+}
+
+function openStudio(tab = 'story') {
+  if (!ensureSignedIn()) return;
+  stopTrackPreview();
+  state.studioOpen = true;
+  state.studioTab = tab;
+  state.studioScreen = 'camera';
+  state.studioSheet = null;
+  state.studioMedia = '';
+  state.studioStickers = [];
+  state.studioOverlayText = '';
+  state.studioCaption = '';
+  state.studioLayoutImages = [];
+  state.studioFrameOn = false;
+  render();
+  if (tab === 'story' || tab === 'reel') void startCamera();
+}
+
+function closeStudio() {
+  stopCamera();
+  stopTrackPreview();
+  state.studioOpen = false;
+  state.studioSheet = null;
+  state.studioCountdown = 0;
+  render();
+}
+
+function getSelectedAudio() {
+  return AUDIO_TRACKS.find((t) => t.id === state.studioAudioId) || AUDIO_TRACKS[0];
+}
+
+function getSelectedEffect() {
+  return STUDIO_EFFECTS.find((f) => f.id === state.studioEffectId) || STUDIO_EFFECTS[0];
+}
+
+// Reel playback progress loop
+window.setInterval(() => {
+  if (state.activeTab !== 'reels' || state.studioOpen) return;
+  document.querySelectorAll('[data-reel-card]').forEach((card) => {
+    const id = card.getAttribute('data-reel-card');
+    if (!id) return;
+    const vid = card.querySelector('video');
+    const bar = card.querySelector('[data-reel-progress]');
+    const timeEl = card.querySelector('[data-reel-time]');
+    if (vid) {
+      if (vid.duration && !Number.isNaN(vid.duration)) {
+        if (bar) bar.style.width = `${Math.min(100, (vid.currentTime / vid.duration) * 100)}%`;
+        if (timeEl) timeEl.textContent = `${fmtSec(vid.currentTime)} / ${fmtSec(vid.duration)}`;
+      }
+      return;
+    }
+    if (state.pausedReels.has(id)) return;
+    const next = (state.reelElapsed[id] || 0) + 0.25 >= 15 ? 0 : (state.reelElapsed[id] || 0) + 0.25;
+    state.reelElapsed[id] = next;
+    if (bar) bar.style.width = `${(next / 15) * 100}%`;
+    if (timeEl) timeEl.textContent = `${fmtSec(next)} / 0:15`;
+  });
+}, 250);
+
 if (window.location.hostname === '127.0.0.1') {
   window.location.replace(normalizeLocalhostUrl());
 }
-
 applyTheme();
 
 const configRes = await fetch('/firebase-applet-config.json');
@@ -485,65 +550,34 @@ function getCurrentProfile() {
     isPublic: true,
   };
 }
-
 function getLivePosts() {
   const m = new Map();
   for (const p of [...state.publicPosts, ...state.myPosts]) m.set(p.id, p);
   return Array.from(m.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 }
-
-function getAllPosts() {
-  const lp = getLivePosts();
-  return lp.length ? lp : SAMPLE_POSTS;
-}
-
+const getAllPosts = () => (getLivePosts().length ? getLivePosts() : SAMPLE_POSTS);
 function getLiveStories() {
   const m = new Map();
   for (const s of [...state.publicStories, ...state.myStories]) m.set(s.id, s);
   return Array.from(m.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 }
-
-function getAllStories() {
-  const ls = getLiveStories();
-  return ls.length ? ls : SAMPLE_STORIES;
-}
-
+const getAllStories = () => (getLiveStories().length ? getLiveStories() : SAMPLE_STORIES);
 function getLiveGroups() {
   const m = new Map();
   for (const g of [...state.publicGroups, ...state.myGroups]) m.set(g.id, g);
   return Array.from(m.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 }
-
-function getAllGroups() {
-  const lg = getLiveGroups();
-  return lg.length ? lg : SAMPLE_GROUPS;
-}
-
-function reactionsFor(postId) {
-  return state.reactions.filter((r) => r.postId === postId);
-}
-
-function commentsFor(postId) {
-  return state.comments.filter((c) => c.postId === postId).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
-}
-
-function membersFor(groupId) {
-  return state.groupMembers.filter((m) => m.groupId === groupId);
-}
-
-function isBookmarked(postId) {
-  return state.bookmarks.some((b) => b.postId === postId);
-}
-
-function followingSet() {
-  if (!state.user) return new Set();
-  return new Set(state.follows.filter((f) => f.ownerId === state.user.uid).map((f) => f.targetUid));
-}
-
-function followerSet() {
-  if (!state.user) return new Set();
-  return new Set(state.follows.filter((f) => f.targetUid === state.user.uid).map((f) => f.ownerId));
-}
+const getAllGroups = () => (getLiveGroups().length ? getLiveGroups() : SAMPLE_GROUPS);
+const reactionsFor = (postId) => state.reactions.filter((r) => r.postId === postId);
+const commentsFor = (postId) => state.comments.filter((c) => c.postId === postId).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+const membersFor = (groupId) => state.groupMembers.filter((m) => m.groupId === groupId);
+const isBookmarked = (postId) => state.bookmarks.some((b) => b.postId === postId);
+const followingSet = () => (state.user ? new Set(state.follows.filter((f) => f.ownerId === state.user.uid).map((f) => f.targetUid)) : new Set());
+const followerSet = () => (state.user ? new Set(state.follows.filter((f) => f.targetUid === state.user.uid).map((f) => f.ownerId)) : new Set());
+const repostCountFor = (post) => {
+  const tagKey = `repost_${post.id.slice(0, 14).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  return getLivePosts().filter((p) => (p.tags || []).includes(tagKey)).length + (post.isSample ? 14 : 0);
+};
 
 function ensureSignedIn() {
   if (auth.currentUser && state.profileReady) return auth.currentUser;
@@ -574,7 +608,7 @@ async function doGoogleSignIn() {
     const code = err?.code || '';
     if (['auth/popup-blocked', 'auth/popup-closed-by-user', 'auth/cancelled-popup-request', 'auth/unauthorized-domain'].includes(code)) {
       state.showBrowserLink = true;
-      state.authError = 'Pop-up sign-in was blocked or cancelled. Open Siki in a browser tab to sign in.';
+      state.authError = 'Pop-up sign-in was blocked or cancelled. Open Siki in Chrome to sign in.';
     } else {
       state.authError = err?.message || 'Sign-in failed.';
     }
@@ -600,28 +634,12 @@ async function emitNotif(recipientUid, type, text, targetId) {
   } catch (_) {}
 }
 
-// Public listeners
-onSnapshot(query(collection(db, 'posts'), where('isPublic', '==', true)), (snap) => {
-  state.publicPosts = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  render();
-}, () => {});
+// Public Firestore listeners
+onSnapshot(query(collection(db, 'posts'), where('isPublic', '==', true)), (s) => { state.publicPosts = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); }, () => {});
+onSnapshot(query(collection(db, 'stories'), where('isPublic', '==', true)), (s) => { state.publicStories = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); }, () => {});
+onSnapshot(query(collection(db, 'groups'), where('isPublic', '==', true)), (s) => { state.publicGroups = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); }, () => {});
+onSnapshot(query(collection(db, 'profiles'), where('isPublic', '==', true)), (s) => { state.profiles = s.docs.map((d) => ({ ...d.data(), uid: d.id })); render(); }, () => {});
 
-onSnapshot(query(collection(db, 'stories'), where('isPublic', '==', true)), (snap) => {
-  state.publicStories = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  render();
-}, () => {});
-
-onSnapshot(query(collection(db, 'groups'), where('isPublic', '==', true)), (snap) => {
-  state.publicGroups = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  render();
-}, () => {});
-
-onSnapshot(query(collection(db, 'profiles'), where('isPublic', '==', true)), (snap) => {
-  state.profiles = snap.docs.map((d) => ({ ...d.data(), uid: d.id }));
-  render();
-}, () => {});
-
-// Authenticated listeners
 let scopedUnsubs = [];
 function clearScoped() {
   scopedUnsubs.forEach((u) => u());
@@ -644,10 +662,7 @@ onAuthStateChanged(auth, async (u) => {
   clearScoped();
   state.user = u;
   state.authReady = true;
-  if (!u) {
-    render();
-    return;
-  }
+  if (!u) { render(); return; }
 
   const pRef = doc(db, 'profiles', u.uid);
   try {
@@ -670,58 +685,51 @@ onAuthStateChanged(auth, async (u) => {
       });
     }
     state.profileReady = true;
-  } catch (err) {
-    console.error('Profile init error:', err);
-  }
+  } catch (err) { console.error('Profile init:', err); }
 
   const uid = u.uid;
-  const sub = (q, cb) => scopedUnsubs.push(onSnapshot(q, cb, (e) => console.warn('Listener:', e.message)));
-
+  const sub = (q, cb) => scopedUnsubs.push(onSnapshot(q, cb, () => {}));
   sub(query(collection(db, 'posts'), where('ownerId', '==', uid)), (s) => { state.myPosts = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); });
   sub(query(collection(db, 'stories'), where('ownerId', '==', uid)), (s) => { state.myStories = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); });
   sub(query(collection(db, 'groups'), where('ownerId', '==', uid)), (s) => { state.myGroups = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); });
   sub(query(collection(db, 'bookmarks'), where('ownerId', '==', uid)), (s) => { state.bookmarks = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); });
 
-  const rBuckets = { a: [], b: [], c: [] };
-  const flushR = () => { const m = new Map(); for (const x of [...rBuckets.a, ...rBuckets.b, ...rBuckets.c]) m.set(x.id, x); state.reactions = Array.from(m.values()); render(); };
-  sub(query(collection(db, 'reactions'), where('postIsPublic', '==', true)), (s) => { rBuckets.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushR(); });
-  sub(query(collection(db, 'reactions'), where('postOwnerId', '==', uid)), (s) => { rBuckets.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushR(); });
-  sub(query(collection(db, 'reactions'), where('ownerId', '==', uid)), (s) => { rBuckets.c = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushR(); });
+  const rB = { a: [], b: [], c: [] };
+  const fR = () => { const m = new Map(); [...rB.a, ...rB.b, ...rB.c].forEach((x) => m.set(x.id, x)); state.reactions = Array.from(m.values()); render(); };
+  sub(query(collection(db, 'reactions'), where('postIsPublic', '==', true)), (s) => { rB.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); fR(); });
+  sub(query(collection(db, 'reactions'), where('postOwnerId', '==', uid)), (s) => { rB.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); fR(); });
+  sub(query(collection(db, 'reactions'), where('ownerId', '==', uid)), (s) => { rB.c = s.docs.map((d) => ({ id: d.id, ...d.data() })); fR(); });
 
-  const cBuckets = { a: [], b: [], c: [] };
-  const flushC = () => { const m = new Map(); for (const x of [...cBuckets.a, ...cBuckets.b, ...cBuckets.c]) m.set(x.id, x); state.comments = Array.from(m.values()); render(); };
-  sub(query(collection(db, 'comments'), where('postIsPublic', '==', true)), (s) => { cBuckets.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushC(); });
-  sub(query(collection(db, 'comments'), where('postOwnerId', '==', uid)), (s) => { cBuckets.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushC(); });
-  sub(query(collection(db, 'comments'), where('ownerId', '==', uid)), (s) => { cBuckets.c = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushC(); });
+  const cB = { a: [], b: [], c: [] };
+  const fC = () => { const m = new Map(); [...cB.a, ...cB.b, ...cB.c].forEach((x) => m.set(x.id, x)); state.comments = Array.from(m.values()); render(); };
+  sub(query(collection(db, 'comments'), where('postIsPublic', '==', true)), (s) => { cB.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); fC(); });
+  sub(query(collection(db, 'comments'), where('postOwnerId', '==', uid)), (s) => { cB.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); fC(); });
+  sub(query(collection(db, 'comments'), where('ownerId', '==', uid)), (s) => { cB.c = s.docs.map((d) => ({ id: d.id, ...d.data() })); fC(); });
 
-  const fBuckets = { a: [], b: [] };
-  const flushF = () => { const m = new Map(); for (const x of [...fBuckets.a, ...fBuckets.b]) m.set(x.id, x); state.follows = Array.from(m.values()); render(); };
-  sub(query(collection(db, 'follows'), where('ownerId', '==', uid)), (s) => { fBuckets.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushF(); });
-  sub(query(collection(db, 'follows'), where('targetUid', '==', uid)), (s) => { fBuckets.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushF(); });
+  const fB = { a: [], b: [] };
+  const fF = () => { const m = new Map(); [...fB.a, ...fB.b].forEach((x) => m.set(x.id, x)); state.follows = Array.from(m.values()); render(); };
+  sub(query(collection(db, 'follows'), where('ownerId', '==', uid)), (s) => { fB.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); fF(); });
+  sub(query(collection(db, 'follows'), where('targetUid', '==', uid)), (s) => { fB.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); fF(); });
 
-  const mBuckets = { a: [], b: [], c: [] };
-  const flushM = () => { const m = new Map(); for (const x of [...mBuckets.a, ...mBuckets.b, ...mBuckets.c]) m.set(x.id, x); state.groupMembers = Array.from(m.values()); render(); };
-  sub(query(collection(db, 'groupMembers'), where('groupIsPublic', '==', true)), (s) => { mBuckets.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushM(); });
-  sub(query(collection(db, 'groupMembers'), where('groupOwnerId', '==', uid)), (s) => { mBuckets.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushM(); });
-  sub(query(collection(db, 'groupMembers'), where('ownerId', '==', uid)), (s) => { mBuckets.c = s.docs.map((d) => ({ id: d.id, ...d.data() })); flushM(); });
+  const mB = { a: [], b: [], c: [] };
+  const fM = () => { const m = new Map(); [...mB.a, ...mB.b, ...mB.c].forEach((x) => m.set(x.id, x)); state.groupMembers = Array.from(m.values()); render(); };
+  sub(query(collection(db, 'groupMembers'), where('groupIsPublic', '==', true)), (s) => { mB.a = s.docs.map((d) => ({ id: d.id, ...d.data() })); fM(); });
+  sub(query(collection(db, 'groupMembers'), where('groupOwnerId', '==', uid)), (s) => { mB.b = s.docs.map((d) => ({ id: d.id, ...d.data() })); fM(); });
+  sub(query(collection(db, 'groupMembers'), where('ownerId', '==', uid)), (s) => { mB.c = s.docs.map((d) => ({ id: d.id, ...d.data() })); fM(); });
 
   sub(query(collection(db, 'conversations'), where('participantIds', 'array-contains', uid)), (s) => {
     state.conversations = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
     render();
   });
-  sub(query(collection(db, 'messages'), where('participantIds', 'array-contains', uid)), (s) => {
-    state.messages = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-    render();
-  });
+  sub(query(collection(db, 'messages'), where('participantIds', 'array-contains', uid)), (s) => { state.messages = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); });
   sub(query(collection(db, 'notifications'), where('recipientUid', '==', uid)), (s) => {
     state.notifications = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     render();
   });
-
   render();
 });
 
-// Actions
+// Core Actions
 async function seedStarter() {
   const u = ensureSignedIn();
   const me = getCurrentProfile();
@@ -742,7 +750,7 @@ async function seedStarter() {
         bgGradient: p.bgGradient || '',
         audioLabel: p.audioLabel || '',
         location: p.location || '',
-        tags: p.tags || [],
+        tags: (p.tags || []).slice(0, 10),
         groupId: '',
         groupName: '',
         isPublic: true,
@@ -785,13 +793,123 @@ async function seedStarter() {
         createdAt: now,
       });
     }
-    toast('Sample feed, stories & groups published!');
+    toast('Sample feed, reels, stories & groups published!');
   } catch (err) {
-    console.error(err);
     toast(err.message || 'Could not load sample feed.');
   } finally {
     state.seeding = false;
     render();
+  }
+}
+
+async function publishFromStudio(target) {
+  // target: 'story' | 'close_friends' | 'reel'
+  const u = ensureSignedIn();
+  const me = getCurrentProfile();
+  if (!u || !me || state.studioPublishing) return;
+  state.studioPublishing = true;
+  render();
+  try {
+    const audio = getSelectedAudio();
+    const effect = getSelectedEffect();
+    const green = GREEN_SCREEN_BGS.find((g) => g.id === state.studioGreenBgId);
+    const activeGrad = (green && green.css) || state.studioGradient;
+    const isVideo = isVideoUrl(state.studioMedia);
+
+    let finalMedia = state.studioMedia;
+    if (!isVideo) {
+      finalMedia = await bakeStudioImage({
+        mediaUrl: state.studioMedia,
+        layoutImages: state.studioLayoutImages,
+        bgGradient: activeGrad,
+        filterCss: effect.css,
+        touchUp: state.studioTouchUp,
+        frameOn: state.studioFrameOn,
+        overlayText: state.studioOverlayText,
+        stickers: state.studioStickers,
+        isLayout: state.studioLayoutMode && state.studioLayoutImages.length >= 2,
+      });
+    }
+
+    const now = new Date().toISOString();
+    const caption = state.studioCaption.trim() || state.studioOverlayText.trim() || (target === 'reel' ? 'New reel on Siki ✨' : '');
+    const audioLabel = audio ? `${audio.title} · ${audio.artist}`.slice(0, 100) : 'Original Audio';
+
+    if (target === 'reel' || state.studioTab === 'reel') {
+      await addDoc(collection(db, 'posts'), {
+        ownerId: u.uid,
+        authorName: me.displayName,
+        authorUsername: me.username,
+        authorAvatar: me.avatarUrl || '',
+        type: 'reel',
+        caption: caption.slice(0, 2200),
+        mediaUrl: finalMedia,
+        bgGradient: '',
+        audioLabel,
+        location: '',
+        tags: extractTags(caption).concat(state.studioBoomerang ? ['boomerang'] : []).slice(0, 10),
+        groupId: '',
+        groupName: '',
+        isPublic: target !== 'close_friends',
+        createdAt: now,
+        updatedAt: now,
+      });
+      state.activeTab = 'reels';
+      toast('Reel published! 🎬');
+    } else {
+      await addDoc(collection(db, 'stories'), {
+        ownerId: u.uid,
+        authorName: me.displayName,
+        authorUsername: me.username,
+        authorAvatar: me.avatarUrl || '',
+        caption: caption.slice(0, 240),
+        mediaUrl: finalMedia,
+        bgGradient: '',
+        isPublic: target !== 'close_friends',
+        expiresAt: new Date(Date.now() + 86400 * 1000).toISOString(),
+        createdAt: now,
+      });
+      state.activeTab = 'feed';
+      toast(target === 'close_friends' ? 'Shared to Close Friends ★' : 'Shared to Your story!');
+    }
+    closeStudio();
+  } catch (err) {
+    toast(err.message || 'Could not publish.');
+  } finally {
+    state.studioPublishing = false;
+    render();
+  }
+}
+
+async function repostPost(post) {
+  const u = ensureSignedIn();
+  const me = getCurrentProfile();
+  if (!u || !me) return;
+  try {
+    const now = new Date().toISOString();
+    const tagKey = `repost_${post.id.slice(0, 14).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const tags = Array.from(new Set(['repost', tagKey, ...(post.tags || [])])).slice(0, 10);
+    await addDoc(collection(db, 'posts'), {
+      ownerId: u.uid,
+      authorName: me.displayName,
+      authorUsername: me.username,
+      authorAvatar: me.avatarUrl || '',
+      type: post.type,
+      caption: `Reposted from @${post.authorUsername}: ${post.caption}`.slice(0, 2200),
+      mediaUrl: post.type === 'text' ? '' : (post.mediaUrl || ''),
+      bgGradient: post.type === 'text' ? safeGrad(post.bgGradient) : '',
+      audioLabel: post.audioLabel || '',
+      location: post.location || '',
+      tags,
+      groupId: '',
+      groupName: '',
+      isPublic: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    toast('Reposted to your feed! 🔁');
+  } catch (err) {
+    toast(err.message || 'Repost failed.');
   }
 }
 
@@ -806,11 +924,9 @@ async function reactToPost(post, type) {
   const rId = `${post.id}_${u.uid}`;
   const existing = state.reactions.find((r) => r.id === rId);
   try {
-    if (existing && existing.type === type) {
-      await deleteDoc(doc(db, 'reactions', rId));
-    } else if (existing) {
-      await updateDoc(doc(db, 'reactions', rId), { type });
-    } else {
+    if (existing && existing.type === type) await deleteDoc(doc(db, 'reactions', rId));
+    else if (existing) await updateDoc(doc(db, 'reactions', rId), { type });
+    else {
       await setDoc(doc(db, 'reactions', rId), {
         postId: post.id,
         postOwnerId: post.ownerId,
@@ -823,9 +939,7 @@ async function reactToPost(post, type) {
       });
       if (post.isPublic) await emitNotif(post.ownerId, 'like', 'reacted to your post', post.id);
     }
-  } catch (err) {
-    toast(err.message || 'Reaction failed.');
-  }
+  } catch (err) { toast(err.message || 'Reaction failed.'); }
 }
 
 async function addComment(post, text) {
@@ -850,30 +964,18 @@ async function addComment(post, text) {
     });
     state.openComments.add(post.id);
     if (post.isPublic) await emitNotif(post.ownerId, 'comment', `commented: "${text.trim().slice(0, 70)}"`, post.id);
-  } catch (err) {
-    toast(err.message || 'Could not post comment.');
-  }
+  } catch (err) { toast(err.message || 'Could not post comment.'); }
 }
 
 async function toggleBookmark(post) {
-  if (post.isSample) {
-    toast('Load Sample Feed or publish a post to bookmark.');
-    return;
-  }
+  if (post.isSample) { toast('Load Sample Feed or publish a post to save.'); return; }
   const u = ensureSignedIn();
   if (!u) return;
   const bId = `${u.uid}_${post.id}`;
   try {
-    if (isBookmarked(post.id)) {
-      await deleteDoc(doc(db, 'bookmarks', bId));
-      toast('Removed from Saved.');
-    } else {
-      await setDoc(doc(db, 'bookmarks', bId), { ownerId: u.uid, postId: post.id, createdAt: new Date().toISOString() });
-      toast('Saved to your profile!');
-    }
-  } catch (err) {
-    toast(err.message || 'Bookmark failed.');
-  }
+    if (isBookmarked(post.id)) { await deleteDoc(doc(db, 'bookmarks', bId)); toast('Removed from Saved.'); }
+    else { await setDoc(doc(db, 'bookmarks', bId), { ownerId: u.uid, postId: post.id, createdAt: new Date().toISOString() }); toast('Saved to your profile!'); }
+  } catch (err) { toast(err.message || 'Bookmark failed.'); }
 }
 
 async function toggleFollow(targetUid, targetName) {
@@ -881,34 +983,25 @@ async function toggleFollow(targetUid, targetName) {
   if (!u || u.uid === targetUid) return;
   const fId = `${u.uid}_${targetUid}`;
   try {
-    if (followingSet().has(targetUid)) {
-      await deleteDoc(doc(db, 'follows', fId));
-      toast(`Unfollowed ${targetName}`);
-    } else {
+    if (followingSet().has(targetUid)) { await deleteDoc(doc(db, 'follows', fId)); toast(`Unfollowed ${targetName}`); }
+    else {
       await setDoc(doc(db, 'follows', fId), { ownerId: u.uid, targetUid, createdAt: new Date().toISOString() });
       await emitNotif(targetUid, 'follow', 'started following you', u.uid);
       toast(`Following ${targetName}!`);
     }
-  } catch (err) {
-    toast(err.message || 'Follow action failed.');
-  }
+  } catch (err) { toast(err.message || 'Follow action failed.'); }
 }
 
 async function toggleJoinGroup(group) {
-  if (group.isSample) {
-    toast('Load Sample Feed or create a group to join.');
-    return;
-  }
+  if (group.isSample) { toast('Load Sample Feed or create a group to join.'); return; }
   const u = ensureSignedIn();
   const me = getCurrentProfile();
   if (!u || !me) return;
   const mId = `${group.id}_${u.uid}`;
   const joined = state.groupMembers.some((m) => m.id === mId);
   try {
-    if (joined) {
-      await deleteDoc(doc(db, 'groupMembers', mId));
-      toast(`Left ${group.name}`);
-    } else {
+    if (joined) { await deleteDoc(doc(db, 'groupMembers', mId)); toast(`Left ${group.name}`); }
+    else {
       await setDoc(doc(db, 'groupMembers', mId), {
         groupId: group.id,
         groupOwnerId: group.ownerId,
@@ -921,9 +1014,7 @@ async function toggleJoinGroup(group) {
       if (group.isPublic) await emitNotif(group.ownerId, 'group_join', `joined ${group.name}`, group.id);
       toast(`Joined ${group.name}!`);
     }
-  } catch (err) {
-    toast(err.message || 'Group action failed.');
-  }
+  } catch (err) { toast(err.message || 'Group action failed.'); }
 }
 
 async function sendMessage(recipient, text) {
@@ -935,8 +1026,7 @@ async function sendMessage(recipient, text) {
   const now = new Date().toISOString();
   try {
     const convRef = doc(db, 'conversations', convId);
-    const existsConv = state.conversations.some((c) => c.id === convId);
-    if (existsConv) {
+    if (state.conversations.some((c) => c.id === convId)) {
       await updateDoc(convRef, { lastMessage: text.trim().slice(0, 500), lastSenderId: u.uid, updatedAt: now });
     } else {
       await setDoc(convRef, {
@@ -958,28 +1048,31 @@ async function sendMessage(recipient, text) {
       createdAt: now,
     });
     await emitNotif(recipient.uid, 'message', 'sent you a message', convId);
-  } catch (err) {
-    toast(err.message || 'Message failed.');
-  }
+  } catch (err) { toast(err.message || 'Message failed.'); }
 }
 
+// Rendering Components
 function renderStoryBar() {
   const stories = getAllStories();
   const me = getCurrentProfile();
   return `
-    <section class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
-      <div class="no-scrollbar flex items-center gap-3 overflow-x-auto pb-1">
-        <button data-action="open-composer" data-mode="story" class="group flex shrink-0 flex-col items-center gap-1.5 text-center">
+    <section class="py-2">
+      <div class="no-scrollbar flex items-center gap-3.5 overflow-x-auto px-1 pb-1">
+        <button data-action="open-studio" data-tab="story" class="group flex shrink-0 flex-col items-center gap-1.5 text-center">
           <div class="relative">
-            ${avatarHtml(me?.displayName || 'You', me?.avatarUrl, 'lg')}
-            <span class="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-gradient-to-tr from-blue-600 to-fuchsia-600 text-xs font-bold text-white shadow-sm dark:border-[#111827]">+</span>
+            ${avatarHtml(me?.displayName || 'Your story', me?.avatarUrl, 'lg')}
+            <span class="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-slate-900 text-sm font-bold text-white shadow-sm dark:border-[#090d16] dark:bg-white dark:text-slate-900">+</span>
           </div>
-          <span class="max-w-[70px] truncate text-xs font-medium text-slate-700 dark:text-slate-300">Add story</span>
+          <span class="max-w-[74px] truncate text-[11px] font-medium text-slate-700 dark:text-slate-300">Your story</span>
         </button>
         ${stories.map((s, idx) => `
           <button data-action="view-story" data-idx="${idx}" class="group flex shrink-0 flex-col items-center gap-1.5 text-center">
-            <div class="transition-transform group-hover:scale-105">${avatarHtml(s.authorName, s.authorAvatar, 'lg', true)}</div>
-            <span class="max-w-[70px] truncate text-xs font-medium text-slate-700 dark:text-slate-300">${esc(s.authorName.split(' ')[0])}</span>
+            <div class="relative transition-transform group-hover:scale-105">
+              ${avatarHtml(s.authorName, s.authorAvatar, 'lg', true, !s.isPublic)}
+              ${s.isLive ? `<span class="absolute -bottom-1 left-1/2 -translate-x-1/2 rounded-full border-2 border-white bg-rose-600 px-1.5 py-[1px] text-[9px] font-extrabold tracking-wide text-white dark:border-[#090d16]">LIVE</span>` : ''}
+              ${!s.isPublic ? `<span class="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full border-2 border-white bg-emerald-500 text-[9px] text-white dark:border-[#090d16]">★</span>` : ''}
+            </div>
+            <span class="max-w-[74px] truncate text-[11px] font-medium text-slate-700 dark:text-slate-300">${esc(s.authorUsername || s.authorName.split(' ')[0])}</span>
           </button>
         `).join('')}
       </div>
@@ -992,91 +1085,89 @@ function renderPostCard(post) {
   const cmts = commentsFor(post.id);
   const myReact = state.user ? reacts.find((r) => r.ownerId === state.user.uid) : null;
   const saved = isBookmarked(post.id);
-  const distinct = Array.from(new Set(reacts.map((r) => REACTION_META[r.type]?.emoji).filter(Boolean))).slice(0, 3);
+  const reposts = repostCountFor(post);
   const showCmts = state.openComments.has(post.id);
   const isOwner = state.user && post.ownerId === state.user.uid && !post.isSample;
   const pickerOpen = state.openPickerPostId === post.id;
+  const carousel = Array.isArray(post.carousel) && post.carousel.length > 1 ? post.carousel : null;
+  const cIdx = carousel ? (state.carouselIdx[post.id] || 0) % carousel.length : 0;
+  const activeMedia = carousel ? carousel[cIdx] : post.mediaUrl;
 
   return `
-    <article class="animate-fade-in overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm dark:border-slate-800 dark:bg-[#111827]" data-post-id="${esc(post.id)}">
-      <header class="flex items-start justify-between gap-3 px-4 pt-4 pb-3">
-        <button data-action="${post.isSample ? '' : 'open-profile'}" data-uid="${esc(post.ownerId)}" class="flex min-w-0 items-center gap-3 text-left">
-          ${avatarHtml(post.authorName, post.authorAvatar, 'md', post.type === 'reel')}
+    <article class="animate-fade-in overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm dark:border-slate-800/90 dark:bg-[#0e1420]" data-post-id="${esc(post.id)}">
+      <header class="flex items-center justify-between gap-3 px-3.5 py-2.5">
+        <button data-action="${post.isSample ? '' : 'open-profile'}" data-uid="${esc(post.ownerId)}" class="flex min-w-0 items-center gap-2.5 text-left">
+          ${avatarHtml(post.authorName, post.authorAvatar, 'sm', true)}
           <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="truncate text-sm font-bold text-slate-900 dark:text-slate-100">${esc(post.authorName)}</span>
-              <span class="truncate text-xs text-slate-500">@${esc(post.authorUsername)}</span>
-              ${post.isSample ? `<span class="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">Preview</span>` : ''}
-              ${post.groupName ? `<span class="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">👥 ${esc(post.groupName)}</span>` : ''}
+            <div class="flex items-center gap-1.5">
+              <span class="truncate text-sm font-bold">${esc(post.authorUsername || post.authorName)}</span>
+              ${post.isSample ? `<span class="rounded bg-indigo-500/15 px-1.5 py-[1px] text-[9px] font-bold text-indigo-500 dark:text-indigo-300">Preview</span>` : ''}
             </div>
-            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-              <span>${esc(relTime(post.createdAt))}</span><span>·</span>
-              <span>${post.isPublic ? '🌐 Public' : '🔒 Only me'}</span>
-              ${post.location ? `<span>·</span><span class="truncate">📍 ${esc(post.location)}</span>` : ''}
-            </div>
+            <p class="truncate text-[11px] text-slate-500 dark:text-slate-400">
+              ${post.audioLabel ? `♪ ${esc(post.audioLabel)}` : esc(post.location || relTime(post.createdAt))}
+            </p>
           </div>
         </button>
-        ${isOwner ? `<button data-action="delete-post" data-id="${esc(post.id)}" class="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15" title="Delete post">🗑</button>` : ''}
+        <div class="flex items-center gap-1">
+          ${isOwner ? `<button data-action="delete-post" data-id="${esc(post.id)}" class="rounded-lg p-1.5 text-xs text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15" title="Delete">🗑</button>` : `<span class="px-2 text-slate-400">⋯</span>`}
+        </div>
       </header>
 
       ${post.type === 'text' ? `
-        <div data-action="dbl-like" data-id="${esc(post.id)}" class="relative flex min-h-[230px] cursor-pointer select-none items-center justify-center px-8 py-12 text-center" style="background:${esc(safeGrad(post.bgGradient))}">
+        <div data-action="dbl-like" data-id="${esc(post.id)}" class="relative flex min-h-[250px] cursor-pointer select-none items-center justify-center px-8 py-12 text-center" style="background:${esc(safeGrad(post.bgGradient))}">
           <p class="max-w-lg font-display text-2xl font-bold leading-snug text-white drop-shadow">${esc(post.caption)}</p>
         </div>
-      ` : `
-        <div class="px-4 pb-3 text-[15px] leading-relaxed text-slate-800 dark:text-slate-200">
-          <p class="whitespace-pre-wrap">${esc(post.caption)}</p>
-          ${post.tags?.length ? `<div class="mt-2 flex flex-wrap gap-1.5">${post.tags.map((t) => `<button data-action="tag-search" data-tag="${esc(t)}" class="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">#${esc(t)}</button>`).join('')}</div>` : ''}
+      ` : safeMedia(activeMedia) ? `
+        <div data-action="dbl-like" data-id="${esc(post.id)}" class="relative cursor-pointer select-none overflow-hidden bg-slate-950 ${post.type === 'reel' ? 'aspect-[4/5] max-h-[540px]' : 'aspect-[4/5] max-h-[520px]'} w-full">
+          ${isVideoUrl(activeMedia)
+            ? `<video src="${esc(safeMedia(activeMedia))}" class="h-full w-full object-cover" playsinline loop muted controls preload="metadata"></video>`
+            : `<img src="${esc(safeMedia(activeMedia))}" alt="${esc(post.caption.slice(0, 60))}" class="h-full w-full object-cover ${post.type === 'reel' ? 'reel-motion-a' : ''}" loading="lazy" />`}
+          ${carousel ? `
+            <span class="pointer-events-none absolute right-3 top-3 rounded-full bg-black/65 px-2.5 py-0.5 text-[11px] font-bold text-white backdrop-blur">${cIdx + 1}/${carousel.length}</span>
+            ${cIdx > 0 ? `<button type="button" data-action="carousel-step" data-id="${esc(post.id)}" data-dir="-1" class="absolute left-2 top-1/2 -translate-y-1/2 rounded-full bg-black/50 px-2.5 py-1.5 text-sm text-white backdrop-blur">‹</button>` : ''}
+            ${cIdx < carousel.length - 1 ? `<button type="button" data-action="carousel-step" data-id="${esc(post.id)}" data-dir="1" class="absolute right-2 top-1/2 -translate-y-1/2 rounded-full bg-black/50 px-2.5 py-1.5 text-sm text-white backdrop-blur">›</button>` : ''}
+            <div class="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center gap-1.5">${carousel.map((_, i) => `<span class="h-1.5 w-1.5 rounded-full ${i === cIdx ? 'bg-white' : 'bg-white/40'}"></span>`).join('')}</div>
+          ` : ''}
+          ${post.type === 'reel' ? `<button type="button" data-action="nav" data-tab="reels" class="absolute right-3 bottom-3 rounded-full bg-black/55 px-3 py-1 text-[11px] font-bold text-white backdrop-blur">▶ Watch Reel</button>` : ''}
         </div>
-        ${safeMedia(post.mediaUrl) ? `
-          <div data-action="dbl-like" data-id="${esc(post.id)}" class="relative cursor-pointer select-none overflow-hidden bg-slate-100 dark:bg-slate-900 ${post.type === 'reel' ? 'aspect-[4/5] max-h-[520px]' : 'max-h-[520px]'} w-full">
-            ${isVideoUrl(post.mediaUrl)
-              ? `<video src="${esc(safeMedia(post.mediaUrl))}" class="h-full w-full object-cover" playsinline loop muted controls preload="metadata"></video>`
-              : `<img src="${esc(safeMedia(post.mediaUrl))}" alt="${esc(post.caption.slice(0, 60))}" class="h-full w-full object-cover ${post.type === 'reel' ? 'reel-motion-a' : ''}" loading="lazy" />`}
-            ${post.type === 'reel' ? `<div class="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/75 via-black/20 to-transparent px-4 pb-3 pt-10 text-white"><span class="rounded-full bg-black/40 px-3 py-1 text-xs font-medium backdrop-blur">♪ ${esc(post.audioLabel || 'Original Audio')}</span><button type="button" data-action="nav" data-tab="reels" class="pointer-events-auto rounded-full bg-white/25 px-3 py-1 text-[11px] font-semibold backdrop-blur hover:bg-white/40">▶ Watch Reel</button></div>` : ''}
+      ` : ''}
+
+      <div class="relative flex items-center justify-between px-3 pt-2.5 pb-1">
+        <div class="flex items-center gap-3.5">
+          <div class="relative">
+            ${pickerOpen ? `
+              <div class="absolute bottom-full left-0 z-20 mb-1 flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+                ${Object.entries(REACTION_META).map(([k, v]) => `<button data-action="pick-react" data-id="${esc(post.id)}" data-type="${k}" class="flex h-8 w-8 items-center justify-center rounded-full text-lg hover:scale-125 transition-transform">${v.emoji}</button>`).join('')}
+              </div>
+            ` : ''}
+            <button data-action="toggle-picker" data-id="${esc(post.id)}" class="flex items-center gap-1 text-lg ${myReact ? REACTION_META[myReact.type]?.color : ''}">
+              <span>${myReact ? REACTION_META[myReact.type]?.emoji : '🤍'}</span>
+              <span class="text-xs font-bold">${reacts.length}</span>
+            </button>
           </div>
-        ` : ''}
-      `}
-
-      ${post.type === 'text' && post.tags?.length ? `<div class="flex flex-wrap gap-1.5 px-4 pt-3">${post.tags.map((t) => `<button data-action="tag-search" data-tag="${esc(t)}" class="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">#${esc(t)}</button>`).join('')}</div>` : ''}
-
-      <div class="flex items-center justify-between px-4 py-2.5 text-xs text-slate-500">
-        <div class="flex items-center gap-1.5">
-          ${reacts.length ? `<span class="flex -space-x-1">${distinct.map((e) => `<span class="inline-flex h-5 w-5 items-center justify-center rounded-full bg-slate-100 text-[11px] ring-2 ring-white dark:bg-slate-800 dark:ring-[#111827]">${e}</span>`).join('')}</span><span class="font-semibold text-slate-700 dark:text-slate-300">${reacts.length}</span>` : `<span>Be the first to react</span>`}
+          <button data-action="toggle-comments" data-id="${esc(post.id)}" class="flex items-center gap-1 text-lg"><span>💬</span><span class="text-xs font-bold">${cmts.length}</span></button>
+          <button data-action="repost-post" data-id="${esc(post.id)}" class="flex items-center gap-1 text-lg" title="Repost"><span>🔁</span><span class="text-xs font-bold">${reposts}</span></button>
+          <button data-action="share-post" data-id="${esc(post.id)}" class="text-lg" title="Share">✈</button>
         </div>
-        <button data-action="toggle-comments" data-id="${esc(post.id)}" class="hover:underline">${cmts.length} ${cmts.length === 1 ? 'comment' : 'comments'}</button>
+        <button data-action="bookmark-post" data-id="${esc(post.id)}" class="text-lg ${saved ? 'text-amber-500' : ''}" title="${saved ? 'Saved' : 'Save'}">${saved ? '🔖' : '📑'}</button>
       </div>
 
-      <div class="relative flex items-center justify-between border-t border-slate-100 px-2 py-1.5 dark:border-slate-800">
-        <div class="relative flex-1">
-          ${pickerOpen ? `
-            <div class="absolute bottom-full left-1 z-20 mb-1 flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
-              ${Object.entries(REACTION_META).map(([k, v]) => `<button data-action="pick-react" data-id="${esc(post.id)}" data-type="${k}" class="flex h-8 w-8 items-center justify-center rounded-full text-lg transition-transform hover:-translate-y-1 hover:scale-125" title="${v.label}">${v.emoji}</button>`).join('')}
-            </div>
-          ` : ''}
-          <button data-action="toggle-picker" data-id="${esc(post.id)}" class="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-sm font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 ${myReact ? REACTION_META[myReact.type]?.color : 'text-slate-600 dark:text-slate-300'}">
-            <span>${myReact ? REACTION_META[myReact.type]?.emoji : '🤍'}</span>
-            <span>${myReact ? REACTION_META[myReact.type]?.label : 'React'}</span>
-          </button>
-        </div>
-        <button data-action="toggle-comments" data-id="${esc(post.id)}" class="flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2 text-sm font-semibold text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">💬 Comment</button>
-        <button data-action="share-post" data-id="${esc(post.id)}" class="flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2 text-sm font-semibold text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">↗ Share</button>
-        <button data-action="bookmark-post" data-id="${esc(post.id)}" class="rounded-xl px-3 py-2 text-sm hover:bg-slate-100 dark:hover:bg-slate-800 ${saved ? 'text-amber-500' : 'text-slate-500'}" title="${saved ? 'Saved' : 'Save'}">${saved ? '🔖' : '📑'}</button>
+      <div class="px-3.5 pb-3 text-[13px] leading-relaxed">
+        ${post.type !== 'text' ? `<p><span class="font-bold mr-1.5">${esc(post.authorUsername || post.authorName)}</span>${esc(post.caption)}</p>` : ''}
+        ${post.tags?.length ? `<div class="mt-1 flex flex-wrap gap-1.5">${post.tags.slice(0, 6).map((t) => `<button data-action="tag-search" data-tag="${esc(t)}" class="text-xs font-semibold text-blue-500 hover:underline dark:text-blue-400">#${esc(t)}</button>`).join('')}</div>` : ''}
+        <p class="mt-1 text-[10px] uppercase tracking-wider text-slate-400">${esc(relTime(post.createdAt))}${post.groupName ? ` · 👥 ${esc(post.groupName)}` : ''}</p>
       </div>
 
       ${showCmts ? `
-        <div class="border-t border-slate-100 bg-slate-50/70 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/50">
+        <div class="border-t border-slate-100 bg-slate-50/70 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-900/50">
           <div class="space-y-2.5">
-            ${cmts.length === 0 ? `<p class="text-xs text-slate-500">No comments yet. Say something nice!</p>` : cmts.map((c) => `
-              <div class="flex items-start gap-2.5">
+            ${cmts.length === 0 ? `<p class="text-xs text-slate-500">No comments yet.</p>` : cmts.map((c) => `
+              <div class="flex items-start gap-2">
                 ${avatarHtml(c.authorName, c.authorAvatar, 'xs')}
                 <div class="min-w-0 flex-1 rounded-2xl bg-white px-3 py-2 shadow-sm dark:bg-[#111827]">
                   <div class="flex items-center justify-between gap-2">
                     <span class="truncate text-xs font-bold">${esc(c.authorName)}</span>
-                    <div class="flex items-center gap-1.5">
-                      <span class="text-[10px] text-slate-400">${esc(relTime(c.createdAt))}</span>
-                      ${state.user && (c.ownerId === state.user.uid || c.postOwnerId === state.user.uid) ? `<button data-action="delete-comment" data-id="${esc(c.id)}" class="text-[10px] text-slate-400 hover:text-rose-500">✕</button>` : ''}
-                    </div>
+                    ${state.user && (c.ownerId === state.user.uid || c.postOwnerId === state.user.uid) ? `<button data-action="delete-comment" data-id="${esc(c.id)}" class="text-[10px] text-slate-400 hover:text-rose-500">✕</button>` : ''}
                   </div>
                   <p class="mt-0.5 text-xs text-slate-700 dark:text-slate-300">${esc(c.text)}</p>
                 </div>
@@ -1084,8 +1175,8 @@ function renderPostCard(post) {
             `).join('')}
           </div>
           <form data-form="comment" data-id="${esc(post.id)}" class="mt-3 flex items-center gap-2">
-            <input name="text" type="text" maxlength="1000" placeholder="Write a comment..." class="flex-1 rounded-full border border-slate-200 bg-white px-3.5 py-2 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-white" />
-            <button type="submit" class="rounded-full bg-gradient-to-tr from-blue-600 to-fuchsia-600 px-3.5 py-2 text-xs font-bold text-white">Send</button>
+            <input name="text" type="text" maxlength="1000" placeholder="Add a comment..." class="flex-1 rounded-full border border-slate-200 bg-white px-3.5 py-2 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-white" />
+            <button type="submit" class="rounded-full bg-gradient-to-tr from-blue-600 to-fuchsia-600 px-3.5 py-2 text-xs font-bold text-white">Post</button>
           </form>
         </div>
       ` : ''}
@@ -1103,31 +1194,99 @@ function renderMainContent() {
 
   if (state.activeTab === 'feed') {
     return `
-      <div class="space-y-4">
+      <div class="space-y-3.5">
         ${renderStoryBar()}
-        <div class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
-          <div class="flex items-center gap-3">
-            ${avatarHtml(me?.displayName || 'Guest', me?.avatarUrl, 'md')}
-            <button data-action="open-composer" data-mode="post" class="flex-1 rounded-full bg-slate-100 px-4 py-2.5 text-left text-sm text-slate-500 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-400">
-              ${me ? `What's on your mind, ${esc(me.displayName.split(' ')[0])}?` : 'Share a photo, thought, or reel...'}
-            </button>
-          </div>
-          <div class="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
-            <button data-action="open-composer" data-mode="post" class="flex flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">🖼 Photo</button>
-            <button data-action="open-composer" data-mode="reel" class="flex flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">🎬 Reel</button>
-            <button data-action="open-composer" data-mode="story" class="flex flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">✨ Story</button>
-          </div>
-        </div>
         ${livePosts.length === 0 ? `
           <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50 via-blue-50 to-fuchsia-50 px-4 py-3 dark:border-indigo-500/30 dark:from-indigo-500/10 dark:to-fuchsia-500/10">
             <div>
-              <p class="text-xs font-bold text-indigo-900 dark:text-indigo-200">Showing community preview posts</p>
-              <p class="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">Create your own post or load these starters to react, comment & save live.</p>
+              <p class="text-xs font-bold text-indigo-900 dark:text-indigo-200">Preview Feed Active</p>
+              <p class="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">Load starters to test live Likes, Reposts, Comments & Close Friends.</p>
             </div>
             <button data-action="seed-starter" ${state.seeding ? 'disabled' : ''} class="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50">${state.seeding ? 'Loading...' : 'Load Sample Feed'}</button>
           </div>
         ` : ''}
         <div class="space-y-4">${posts.map(renderPostCard).join('')}</div>
+      </div>
+    `;
+  }
+
+  if (state.activeTab === 'reels') {
+    const allReels = posts.filter((p) => p.type === 'reel');
+    const baseList = allReels.length ? allReels : posts.slice(0, 3);
+    const list = state.reelsFilter === 'friends'
+      ? baseList.filter((r) => fSet.has(r.ownerId) || r.ownerId === state.user?.uid)
+      : baseList;
+    const shown = list.length ? list : baseList;
+
+    return `
+      <div class="space-y-3">
+        <div class="flex items-center justify-between px-1">
+          <button data-action="open-studio" data-tab="reel" class="flex h-9 w-9 items-center justify-center rounded-full bg-slate-200/80 text-xl font-bold dark:bg-slate-800">+</button>
+          <div class="flex items-center gap-5">
+            <button data-action="reels-filter" data-filter="all" class="font-display text-lg font-extrabold ${state.reelsFilter === 'all' ? 'text-slate-900 dark:text-white' : 'text-slate-400'}">Reels ▾</button>
+            <button data-action="reels-filter" data-filter="friends" class="flex items-center gap-1.5 font-display text-lg font-bold ${state.reelsFilter === 'friends' ? 'text-slate-900 dark:text-white' : 'text-slate-400'}">
+              Friends
+              <span class="flex -space-x-1.5"><span class="h-5 w-5 rounded-full bg-gradient-to-br from-pink-500 to-purple-500 ring-2 ring-slate-950"></span><span class="h-5 w-5 rounded-full bg-gradient-to-br from-blue-500 to-cyan-400 ring-2 ring-slate-950"></span></span>
+            </button>
+          </div>
+          <button data-action="reel-toggle-mute" class="flex h-9 w-9 items-center justify-center rounded-full bg-slate-200/80 text-base dark:bg-slate-800">${state.reelMuted ? '🔇' : '🔊'}</button>
+        </div>
+
+        <div class="mx-auto flex max-w-[430px] flex-col gap-5 snap-y snap-mandatory">
+          ${shown.map((r, idx) => {
+            const rs = reactionsFor(r.id);
+            const liked = state.user && rs.some((x) => x.ownerId === state.user.uid);
+            const cs = commentsFor(r.id);
+            const reposts = repostCountFor(r);
+            const paused = state.pausedReels.has(r.id);
+            const hasVideo = isVideoUrl(r.mediaUrl);
+            const isFollowing = fSet.has(r.ownerId);
+            const elapsed = state.reelElapsed[r.id] || 0;
+            const motionCls = idx % 2 === 0 ? 'reel-motion-a' : 'reel-motion-b';
+            return `
+              <div data-reel-card="${esc(r.id)}" class="snap-center relative aspect-[9/16] w-full overflow-hidden rounded-3xl bg-black shadow-2xl select-none">
+                <div data-action="reel-tap" data-id="${esc(r.id)}" class="absolute inset-0 cursor-pointer overflow-hidden">
+                  ${hasVideo
+                    ? `<video src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover" playsinline loop ${paused ? '' : 'autoplay'} ${state.reelMuted ? 'muted' : ''}></video>`
+                    : safeMedia(r.mediaUrl)
+                      ? `<img src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover ${motionCls} ${paused ? 'reel-paused' : ''}" />`
+                      : `<div class="h-full w-full ${motionCls} ${paused ? 'reel-paused' : ''}" style="background:${esc(safeGrad(r.bgGradient))}"></div>`}
+                  <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/90"></div>
+                  ${paused ? `<div class="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex h-16 w-16 items-center justify-center rounded-full bg-black/55 text-2xl text-white backdrop-blur">▶</div>` : ''}
+                  ${state.reelBurstId === r.id ? `<div class="animate-heart-pop pointer-events-none absolute left-1/2 top-1/2 text-7xl">❤️</div>` : ''}
+                </div>
+
+                <!-- Right action rail (Image 5 style) -->
+                <div class="absolute right-3 bottom-20 z-10 flex flex-col items-center gap-4 text-white">
+                  <button data-action="pick-react" data-id="${esc(r.id)}" data-type="love" class="flex flex-col items-center gap-0.5"><span class="text-2xl drop-shadow">${liked ? '❤️' : '🤍'}</span><span class="text-[11px] font-bold">${rs.length ? rs.length : 'Likes'}</span></button>
+                  <button data-action="open-reel-comments" data-id="${esc(r.id)}" class="flex flex-col items-center gap-0.5"><span class="text-2xl drop-shadow">💬</span><span class="text-[11px] font-bold">${cs.length}</span></button>
+                  <button data-action="repost-post" data-id="${esc(r.id)}" class="flex flex-col items-center gap-0.5"><span class="text-2xl drop-shadow">🔁</span><span class="text-[11px] font-bold">${reposts}</span></button>
+                  <button data-action="share-post" data-id="${esc(r.id)}" class="flex flex-col items-center gap-0.5"><span class="text-2xl drop-shadow">✈</span></button>
+                  <button data-action="bookmark-post" data-id="${esc(r.id)}" class="flex flex-col items-center gap-0.5"><span class="text-2xl drop-shadow">${isBookmarked(r.id) ? '🔖' : '📑'}</span><span class="text-[11px] font-bold">${isBookmarked(r.id) ? 'Saved' : 'Save'}</span></button>
+                </div>
+
+                <!-- Bottom user, follow, caption, liked-by (Image 5 style) -->
+                <div class="absolute inset-x-4 bottom-6 z-10 pr-16 text-white">
+                  <div class="flex items-center gap-2.5">
+                    ${avatarHtml(r.authorName, r.authorAvatar, 'sm', true)}
+                    <span class="text-sm font-bold">${esc(r.authorUsername || r.authorName)}</span>
+                    ${!r.isSample && (!state.user || state.user.uid !== r.ownerId) ? `<button data-action="toggle-follow" data-uid="${esc(r.ownerId)}" data-name="${esc(r.authorName)}" class="rounded-lg border border-white/60 px-2.5 py-0.5 text-[11px] font-bold ${isFollowing ? 'bg-white/25' : 'bg-black/25'}">${isFollowing ? 'Following' : 'Follow'}</button>` : r.isSample ? `<button data-action="open-studio" data-tab="reel" class="rounded-lg border border-white/60 px-2.5 py-0.5 text-[11px] font-bold">Remix</button>` : ''}
+                  </div>
+                  <p class="mt-2 line-clamp-2 text-[13px] leading-snug text-white/95">${esc(r.caption)}</p>
+                  <div class="mt-2 flex items-center gap-2 text-[11px] text-white/80">
+                    <span class="inline-block ${paused ? '' : 'animate-spin-slow'}">💿</span>
+                    <span class="truncate">${esc(r.audioLabel || 'Original Audio')}</span>
+                    <span data-reel-time class="ml-auto shrink-0 font-semibold">${fmtSec(elapsed)} / 0:15</span>
+                  </div>
+                </div>
+
+                <div class="absolute inset-x-3 bottom-2.5 z-10 h-1 overflow-hidden rounded-full bg-white/30">
+                  <div data-reel-progress class="h-full rounded-full bg-white transition-all duration-200" style="width:${Math.min(100, (elapsed / 15) * 100)}%"></div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
       </div>
     `;
   }
@@ -1145,84 +1304,9 @@ function renderMainContent() {
           ${filtered.map((p) => `
             <button data-action="open-explore-post" data-id="${esc(p.id)}" class="group relative aspect-square overflow-hidden rounded-xl bg-slate-200 dark:bg-slate-800">
               ${safeMedia(p.mediaUrl) ? `<img src="${esc(safeMedia(p.mediaUrl))}" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />` : `<div class="flex h-full w-full items-center justify-center p-4 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="line-clamp-4 font-display text-xs font-bold text-white">${esc(p.caption)}</p></div>`}
-              ${p.type === 'reel' ? `<span class="absolute right-2 top-2 rounded-full bg-black/50 px-2 py-0.5 text-[10px] font-bold text-white">▶</span>` : ''}
+              ${p.type === 'reel' ? `<span class="absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-bold text-white">▶</span>` : ''}
             </button>
           `).join('')}
-        </div>
-      </div>
-    `;
-  }
-
-  if (state.activeTab === 'reels') {
-    const reels = posts.filter((p) => p.type === 'reel');
-    const list = reels.length ? reels : posts.slice(0, 3);
-    return `
-      <div class="space-y-5">
-        <div class="flex items-center justify-between">
-          <div>
-            <h2 class="font-display text-xl font-bold">Reels</h2>
-            <p class="text-xs text-slate-500">Tap to play/pause · Double-tap to like · Tap 🔇 for sound</p>
-          </div>
-          <button data-action="open-composer" data-mode="reel" class="rounded-full bg-gradient-to-r from-pink-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white shadow-sm">+ New Reel</button>
-        </div>
-        <div class="mx-auto flex max-w-[420px] flex-col gap-6 snap-y snap-mandatory">
-          ${list.map((r, idx) => {
-            const rs = reactionsFor(r.id);
-            const liked = state.user && rs.some((x) => x.ownerId === state.user.uid);
-            const cs = commentsFor(r.id);
-            const paused = state.pausedReels.has(r.id);
-            const hasVideo = isVideoUrl(r.mediaUrl);
-            const isFollowing = fSet.has(r.ownerId);
-            const elapsed = state.reelElapsed[r.id] || 0;
-            const pct = Math.min(100, (elapsed / 15) * 100);
-            const motionCls = idx % 2 === 0 ? 'reel-motion-a' : 'reel-motion-b';
-            return `
-              <div data-reel-card="${esc(r.id)}" class="snap-center relative aspect-[9/15] w-full overflow-hidden rounded-3xl bg-slate-950 shadow-2xl select-none">
-                <div data-action="reel-tap" data-id="${esc(r.id)}" class="absolute inset-0 cursor-pointer overflow-hidden">
-                  ${hasVideo
-                    ? `<video src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover" playsinline loop ${paused ? '' : 'autoplay'} ${state.reelMuted ? 'muted' : ''}></video>`
-                    : safeMedia(r.mediaUrl)
-                      ? `<img src="${esc(safeMedia(r.mediaUrl))}" class="h-full w-full object-cover ${motionCls} ${paused ? 'reel-paused' : ''}" />`
-                      : `<div class="h-full w-full ${motionCls} ${paused ? 'reel-paused' : ''}" style="background:${esc(safeGrad(r.bgGradient))}"></div>`}
-                  <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/85"></div>
-                  ${paused ? `<div class="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex h-16 w-16 items-center justify-center rounded-full bg-black/55 text-2xl text-white backdrop-blur shadow-xl">▶</div>` : ''}
-                  ${state.reelBurstId === r.id ? `<div class="animate-heart-pop pointer-events-none absolute left-1/2 top-1/2 text-7xl drop-shadow-2xl">❤️</div>` : ''}
-                </div>
-
-                <div class="absolute inset-x-4 top-4 z-10 flex items-center justify-between">
-                  <span class="rounded-full bg-black/45 px-3 py-1 text-[11px] font-bold text-white backdrop-blur">${paused ? '❚❚ Paused' : '▶ Playing'}</span>
-                  <button data-action="reel-toggle-mute" class="flex h-9 w-9 items-center justify-center rounded-full bg-black/45 text-base text-white backdrop-blur hover:bg-black/65" title="Toggle sound">${state.reelMuted ? '🔇' : '🔊'}</button>
-                </div>
-
-                <div class="absolute right-3 bottom-24 z-10 flex flex-col items-center gap-4 text-white">
-                  <button data-action="pick-react" data-id="${esc(r.id)}" data-type="love" class="flex flex-col items-center gap-1"><span class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-xl backdrop-blur hover:bg-black/65">${liked ? '❤️' : '🤍'}</span><span class="text-[11px] font-semibold">${rs.length}</span></button>
-                  <button data-action="open-reel-comments" data-id="${esc(r.id)}" class="flex flex-col items-center gap-1"><span class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur hover:bg-black/65">💬</span><span class="text-[11px] font-semibold">${cs.length}</span></button>
-                  <button data-action="bookmark-post" data-id="${esc(r.id)}" class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur hover:bg-black/65">${isBookmarked(r.id) ? '🔖' : '📑'}</button>
-                  <button data-action="share-post" data-id="${esc(r.id)}" class="flex h-11 w-11 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur hover:bg-black/65">↗</button>
-                </div>
-
-                <div class="absolute inset-x-4 bottom-7 z-10 pr-16 text-white">
-                  <div class="flex items-center gap-2.5">
-                    ${avatarHtml(r.authorName, r.authorAvatar, 'sm')}
-                    <span class="text-sm font-bold">${esc(r.authorName)}</span>
-                    ${!r.isSample && (!state.user || state.user.uid !== r.ownerId) ? `<button data-action="toggle-follow" data-uid="${esc(r.ownerId)}" data-name="${esc(r.authorName)}" class="rounded-full px-2.5 py-0.5 text-[11px] font-bold ${isFollowing ? 'bg-white/25 text-white' : 'bg-white text-slate-900'}">${isFollowing ? 'Following' : 'Follow'}</button>` : ''}
-                  </div>
-                  <p class="mt-2 line-clamp-3 text-sm leading-snug text-white/95">${esc(r.caption)}</p>
-                  <div class="mt-2.5 flex items-center gap-2">
-                    <span class="inline-flex max-w-[75%] items-center gap-1.5 rounded-full bg-black/45 px-3 py-1 text-[11px] backdrop-blur">
-                      <span class="inline-block ${paused ? '' : 'animate-spin-slow'}">💿</span>
-                      <span class="truncate">${esc(r.audioLabel || 'Original Audio')}</span>
-                    </span>
-                    <span data-reel-time class="text-[11px] font-semibold text-white/80">${fmtSec(elapsed)} / 0:15</span>
-                  </div>
-                </div>
-
-                <div class="absolute inset-x-3 bottom-3 z-10 h-1 overflow-hidden rounded-full bg-white/30">
-                  <div data-reel-progress class="h-full rounded-full bg-gradient-to-r from-pink-500 via-fuchsia-500 to-indigo-400 transition-all duration-200" style="width:${pct}%"></div>
-                </div>
-              </div>
-            `;
-          }).join('')}
         </div>
       </div>
     `;
@@ -1309,7 +1393,7 @@ function renderMainContent() {
     const convId = active ? [state.user.uid, active.uid].sort().join('__') : null;
     const msgs = convId ? state.messages.filter((m) => m.conversationId === convId).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '')) : [];
     return `
-      <div class="flex h-[calc(100vh-150px)] min-h-[460px] overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-sm dark:border-slate-800 dark:bg-[#111827]">
+      <div class="flex h-[calc(100vh-170px)] min-h-[440px] overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-sm dark:border-slate-800 dark:bg-[#111827]">
         <aside class="flex w-28 shrink-0 flex-col border-r border-slate-100 sm:w-60 dark:border-slate-800">
           <div class="border-b border-slate-100 px-3 py-3 dark:border-slate-800"><h2 class="font-display text-sm font-bold">Messages</h2></div>
           <div class="flex-1 overflow-y-auto p-2 space-y-1">
@@ -1359,11 +1443,11 @@ function renderMainContent() {
     `;
   }
 
-  // Profile tab
+  // Profile
   const targetUid = state.viewedProfileUid || state.user?.uid;
   const prof = targetUid && state.user && targetUid === state.user.uid ? getCurrentProfile() : state.profiles.find((p) => p.uid === targetUid) || null;
   if (!prof) {
-    return `<div class="rounded-3xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-[#111827]"><h2 class="font-display text-xl font-bold">Create your Siki profile</h2><p class="mt-1 text-xs text-slate-500">Customize your cover banner, bio, avatar, share posts & reels.</p><button data-action="open-signin" class="mt-5 rounded-full bg-gradient-to-r from-blue-600 to-fuchsia-600 px-6 py-2.5 text-sm font-bold text-white">Sign in with Google</button></div>`;
+    return `<div class="rounded-3xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-[#111827]"><img src="/assets/siki-icon.jpg" alt="Siki" class="mx-auto h-16 w-16 rounded-2xl object-cover shadow-md" /><h2 class="mt-4 font-display text-xl font-bold">Create your Siki profile</h2><p class="mt-1 text-xs text-slate-500">Customize your cover banner, bio, avatar, share stories, templates & reels.</p><button data-action="open-signin" class="mt-5 rounded-full bg-gradient-to-r from-blue-600 to-fuchsia-600 px-6 py-2.5 text-sm font-bold text-white">Sign in with Google</button></div>`;
   }
   const isSelf = state.user && prof.uid === state.user.uid;
   const pPosts = livePosts.filter((p) => p.ownerId === prof.uid);
@@ -1398,24 +1482,336 @@ function renderMainContent() {
   `;
 }
 
+// ==========================================
+// FULL-SCREEN SIKI STUDIO (Images 1, 2, 3, 4)
+// ==========================================
+function renderStudioOverlay() {
+  if (!state.studioOpen) return '';
+  const me = getCurrentProfile();
+  const audio = getSelectedAudio();
+  const effect = getSelectedEffect();
+  const green = GREEN_SCREEN_BGS.find((g) => g.id === state.studioGreenBgId);
+  const fullFilter = [
+    effect.css !== 'none' ? effect.css : '',
+    state.studioTouchUp ? 'brightness(1.08) contrast(0.94) saturate(1.08)' : '',
+  ].filter(Boolean).join(' ') || 'none';
+
+  // --- TEMPLATES BROWSER (Image 4) ---
+  if (state.studioScreen === 'camera' && state.studioTab === 'templates') {
+    const shownTpls = state.templatesSubTab === 'saved'
+      ? TEMPLATES.filter((t) => state.savedTemplates.has(t.id))
+      : TEMPLATES;
+    const featured = shownTpls.filter((t) => t.featured);
+    const others = shownTpls.filter((t) => !t.featured);
+
+    return `
+      <div class="fixed inset-0 z-50 flex flex-col bg-[#0b0d12] text-white">
+        <header class="flex items-center justify-between px-4 py-3.5">
+          <button data-action="close-studio" class="text-2xl leading-none">✕</button>
+          <div class="flex items-center gap-6">
+            <button data-action="templates-subtab" data-tab="browse" class="font-display text-base font-bold ${state.templatesSubTab === 'browse' ? 'text-white' : 'text-slate-500'}">Browse</button>
+            <button data-action="templates-subtab" data-tab="saved" class="font-display text-base font-bold ${state.templatesSubTab === 'saved' ? 'text-white' : 'text-slate-500'}">Saved (${state.savedTemplates.size})</button>
+          </div>
+          <span class="w-6"></span>
+        </header>
+
+        <div class="flex-1 overflow-y-auto px-4 pb-24">
+          <div class="mb-4 flex items-center justify-between rounded-2xl bg-white/5 px-3.5 py-2.5">
+            <div>
+              <p class="text-sm font-bold">End of year recap</p>
+              <p class="text-[11px] text-slate-400">Pick a 2026 template & add your photos</p>
+            </div>
+            <button data-action="use-template" data-id="recap-2026" class="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-bold">Try now</button>
+          </div>
+
+          ${featured.length > 0 ? `
+            <div class="mb-6 grid grid-cols-2 gap-3">
+              ${featured.map((t) => `
+                <div class="relative aspect-[9/14] overflow-hidden rounded-2xl bg-slate-900">
+                  <img src="${esc(t.cover)}" class="h-full w-full object-cover" />
+                  <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/50 via-transparent to-black/70"></div>
+                  <div class="absolute inset-x-3 top-3 flex items-center gap-2"><span class="h-6 w-6 rounded-full bg-white/25 backdrop-blur"></span><span class="truncate text-xs font-bold">${esc(t.author)}</span></div>
+                  <button data-action="use-template" data-id="${esc(t.id)}" class="absolute inset-0 flex items-center justify-center px-3 text-center">
+                    <div class="rounded-2xl bg-white/90 px-4 py-3 text-slate-900 shadow-lg">
+                      <p class="font-display text-sm font-extrabold text-rose-600">${esc(t.title)}</p>
+                      <p class="text-[11px] font-bold">${esc(t.subtitle)}</p>
+                    </div>
+                  </button>
+                  <button data-action="toggle-save-template" data-id="${esc(t.id)}" class="absolute right-2.5 bottom-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-sm backdrop-blur">${state.savedTemplates.has(t.id) ? '🔖' : '📑'}</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+
+          <h3 class="mb-3 font-display text-base font-bold">${state.templatesSubTab === 'saved' ? 'Saved templates' : 'Recommended for you'}</h3>
+          ${shownTpls.length === 0 ? `<p class="py-12 text-center text-xs text-slate-500">No saved templates yet. Tap 📑 on any template to save it!</p>` : `
+            <div class="grid grid-cols-2 gap-3">
+              ${(others.length ? others : shownTpls).map((t) => `
+                <div class="relative aspect-[9/14] overflow-hidden rounded-2xl bg-slate-900">
+                  <img src="${esc(t.cover)}" class="h-full w-full object-cover" />
+                  <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/30 via-transparent to-black/80"></div>
+                  <button data-action="use-template" data-id="${esc(t.id)}" class="absolute inset-x-3 bottom-3 text-left">
+                    <p class="font-display text-sm font-extrabold text-white">${esc(t.title)}</p>
+                    <p class="text-[11px] text-white/75">@${esc(t.author)}</p>
+                  </button>
+                  <button data-action="toggle-save-template" data-id="${esc(t.id)}" class="absolute right-2.5 top-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-sm backdrop-blur">${state.savedTemplates.has(t.id) ? '🔖' : '📑'}</button>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        ${renderStudioBottomTabs()}
+      </div>
+    `;
+  }
+
+  // --- EDITOR & PUBLISH SCREEN (Image 1) ---
+  if (state.studioScreen === 'editor') {
+    const activeGrad = (green && green.css) || state.studioGradient;
+    const isVid = isVideoUrl(state.studioMedia);
+    return `
+      <div class="fixed inset-0 z-50 flex flex-col bg-black text-white">
+        <div class="relative flex-1 overflow-hidden rounded-b-3xl" style="background:${esc(safeGrad(activeGrad))}">
+          ${state.studioLayoutMode && state.studioLayoutImages.length >= 2 ? `
+            <div class="grid h-full w-full ${state.studioLayoutImages.length === 2 ? 'grid-rows-2' : 'grid-cols-2 grid-rows-2'} gap-1 bg-white" style="filter:${esc(fullFilter)}">
+              ${state.studioLayoutImages.slice(0, 4).map((src) => `<img src="${esc(src)}" class="h-full w-full object-cover" />`).join('')}
+            </div>
+          ` : isVid ? `
+            <video src="${esc(safeMedia(state.studioMedia))}" class="h-full w-full object-cover" playsinline autoplay loop muted></video>
+          ` : state.studioMedia ? `
+            <img src="${esc(safeMedia(state.studioMedia))}" class="h-full w-full object-cover ${state.studioBoomerang ? 'reel-motion-a' : ''}" style="filter:${esc(fullFilter)}" />
+          ` : `<div class="h-full w-full" style="background:${esc(safeGrad(activeGrad))}"></div>`}
+
+          ${state.studioFrameOn ? `<div class="pointer-events-none absolute inset-4 rounded-2xl border-[6px] border-white/90"></div>` : ''}
+          ${state.studioOverlayText ? `<div class="pointer-events-none absolute inset-x-6 top-[42%] -translate-y-1/2 rounded-2xl bg-black/45 px-4 py-3 text-center backdrop-blur"><p class="font-display text-2xl font-extrabold text-white">${esc(state.studioOverlayText)}</p></div>` : ''}
+          ${state.studioStickers.map((st, i) => `
+            <button data-action="remove-sticker" data-idx="${i}" class="absolute z-10 drop-shadow-xl" style="left:${22 + ((i * 25) % 55)}%;top:${20 + ((i * 18) % 44)}%;" title="Tap to remove">
+              ${/^[A-Z0-9]+$/.test(st)
+                ? `<span class="rounded-xl bg-white/95 px-3 py-1 font-display text-lg font-extrabold text-slate-900 shadow">${esc(st)}</span>`
+                : `<span class="text-5xl">${esc(st)}</span>`}
+            </button>
+          `).join('')}
+
+          <!-- Top Bar (Image 1) -->
+          <div class="absolute inset-x-3 top-3 z-20 flex items-center justify-between gap-2">
+            <button data-action="studio-back-camera" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-xl backdrop-blur">←</button>
+            <div class="flex flex-col items-center">
+              <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1.5 backdrop-blur">
+                <img src="${esc(audio.cover)}" class="h-6 w-6 rounded-md object-cover" />
+                <button data-action="studio-sheet" data-sheet="audio" class="max-w-[150px] truncate text-xs font-bold">${esc(audio.title)}</button>
+                <button data-action="studio-clear-audio" class="flex h-4 w-4 items-center justify-center rounded-full bg-white text-[10px] font-bold text-black">×</button>
+              </div>
+              <span class="mt-1 text-[10px] font-medium text-white/80 drop-shadow">Suggested audio</span>
+            </div>
+            <span class="w-10"></span>
+          </div>
+
+          <!-- Right Tool Rail (Image 1) -->
+          <div class="absolute right-3 top-16 z-20 flex flex-col gap-3">
+            <button data-action="studio-sheet" data-sheet="stickers" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Stickers">😊</button>
+            <button data-action="studio-sheet" data-sheet="audio" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Music">🎵</button>
+            <button data-action="studio-sheet" data-sheet="effects" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-lg backdrop-blur" title="Effects">✨</button>
+            <button data-action="studio-toggle-frame" class="flex h-10 w-10 items-center justify-center rounded-full ${state.studioFrameOn ? 'bg-indigo-600' : 'bg-black/45'} text-lg backdrop-blur" title="Frame">⧉</button>
+          </div>
+
+          <!-- Caption overlay input (Image 1) -->
+          <div class="absolute inset-x-4 bottom-4 z-20">
+            <input id="studio-caption-input" type="text" value="${esc(state.studioCaption)}" maxlength="240" placeholder="Add a caption..." class="w-full rounded-2xl bg-black/40 px-4 py-3 text-sm text-white placeholder-white/75 backdrop-blur focus:bg-black/60 focus:outline-none" />
+          </div>
+
+          ${renderStudioSheet()}
+        </div>
+
+        <!-- Bottom Publish Bar (Image 1) -->
+        <footer class="flex items-center gap-2 bg-black px-3 py-3.5">
+          <button data-action="studio-publish" data-target="story" ${state.studioPublishing ? 'disabled' : ''} class="flex flex-1 items-center justify-center gap-2 rounded-full bg-white/15 px-3 py-3 text-xs font-bold text-white hover:bg-white/25 disabled:opacity-50">
+            ${avatarHtml(me?.displayName || 'You', me?.avatarUrl, 'xs')}
+            <span>${state.studioTab === 'reel' ? 'Share Reel' : 'Your story'}</span>
+          </button>
+          <button data-action="studio-publish" data-target="close_friends" ${state.studioPublishing ? 'disabled' : ''} class="flex flex-1 items-center justify-center gap-2 rounded-full bg-white/15 px-3 py-3 text-xs font-bold text-white hover:bg-white/25 disabled:opacity-50">
+            <span class="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500 text-xs text-white">★</span>
+            <span>Close Friends</span>
+          </button>
+          <button data-action="studio-publish" data-target="${state.studioTab === 'reel' ? 'reel' : 'story'}" ${state.studioPublishing ? 'disabled' : ''} class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xl font-bold text-white shadow-lg disabled:opacity-50">
+            ${state.studioPublishing ? '…' : '›'}
+          </button>
+        </footer>
+      </div>
+    `;
+  }
+
+  // --- CAMERA STUDIO: STORY (Image 2) & REEL (Image 3) ---
+  const isReel = state.studioTab === 'reel';
+  const activeGrad = (green && green.css) || state.studioGradient;
+  return `
+    <div class="fixed inset-0 z-50 flex flex-col bg-black text-white">
+      <div class="relative flex-1 overflow-hidden rounded-b-3xl" style="background:${esc(safeGrad(activeGrad))}">
+        <video id="studio-camera-video" autoplay playsinline muted class="h-full w-full object-cover ${state.cameraActive && !state.studioCreateTextMode ? '' : 'hidden'}" style="filter:${esc(fullFilter)}"></video>
+
+        ${!state.cameraActive || state.studioCreateTextMode ? `
+          <div class="flex h-full w-full flex-col items-center justify-center px-6 text-center">
+            ${state.studioCreateTextMode ? `
+              <input id="studio-text-input" type="text" value="${esc(state.studioOverlayText)}" maxlength="120" placeholder="Type your story..." class="w-full max-w-sm bg-transparent text-center font-display text-3xl font-extrabold text-white placeholder-white/70 focus:outline-none" />
+              <div class="mt-6 flex flex-wrap justify-center gap-2">${GRADIENT_PRESETS.map((g) => `<button data-action="studio-gradient" data-css="${esc(g.css)}" class="h-7 w-7 rounded-full ring-2 ${state.studioGradient === g.css ? 'ring-white' : 'ring-transparent'}" style="background:${g.css}"></button>`).join('')}</div>
+            ` : `
+              <img src="/assets/siki-icon.jpg" class="mb-4 h-20 w-20 rounded-3xl object-cover shadow-2xl ring-2 ring-white/30" />
+              <p class="font-display text-lg font-bold">Camera Preview</p>
+              <p class="mt-1 max-w-xs text-xs text-white/75">Allow camera access, tap the shutter to use a styled card, or pick a photo/video from your Gallery below.</p>
+            `}
+          </div>
+        ` : ''}
+
+        ${state.studioLayoutMode && state.studioLayoutImages.length > 0 ? `
+          <div class="absolute right-3 top-20 z-20 rounded-2xl bg-black/60 p-1.5 backdrop-blur">
+            <p class="px-1 text-[10px] font-bold">Layout ${state.studioLayoutImages.length}/4</p>
+            <div class="mt-1 grid grid-cols-2 gap-1">
+              ${state.studioLayoutImages.map((src) => `<img src="${esc(src)}" class="h-9 w-7 rounded object-cover" />`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        ${state.studioCountdown > 0 ? `<div class="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-black/40 font-display text-8xl font-black text-white">${state.studioCountdown}</div>` : ''}
+
+        <!-- Top Controls (Images 2 & 3) -->
+        <div class="absolute inset-x-4 top-4 z-20 flex items-center justify-between">
+          <button data-action="close-studio" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-2xl backdrop-blur">✕</button>
+          <div class="flex items-center gap-2">
+            <button data-action="studio-toggle-flash" class="flex h-10 w-10 items-center justify-center rounded-full ${state.studioFlash ? 'bg-amber-400 text-black' : 'bg-black/35 text-white'} text-base backdrop-blur" title="Flash">⚡</button>
+            ${isReel ? `
+              <button data-action="studio-cycle-speed" class="flex h-10 min-w-[44px] items-center justify-center rounded-full bg-black/35 px-2.5 text-xs font-bold backdrop-blur">${state.studioSpeed}</button>
+              <button data-action="studio-cycle-timer" class="flex h-10 min-w-[44px] items-center justify-center rounded-full ${state.studioTimerSec ? 'bg-indigo-600' : 'bg-black/35'} px-2.5 text-xs font-bold backdrop-blur">${state.studioTimerSec ? `${state.studioTimerSec}s` : '⏱'}</button>
+            ` : ''}
+          </div>
+          <button data-action="studio-sheet" data-sheet="effects" class="flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-lg backdrop-blur" title="Settings & Effects">⚙</button>
+        </div>
+
+        ${isReel ? `
+          <div class="absolute inset-x-0 top-16 z-20 flex justify-center">
+            <button data-action="studio-sheet" data-sheet="audio" class="flex items-center gap-2 rounded-full bg-black/45 px-4 py-1.5 text-xs font-bold backdrop-blur">
+              <span>🎵</span><span>${audio ? esc(audio.title) : 'Add audio'}</span>
+            </button>
+          </div>
+        ` : ''}
+
+        <!-- Left Tool Rail (Images 2 & 3) -->
+        <div class="absolute left-4 top-1/2 z-20 flex -translate-y-1/2 flex-col gap-4">
+          ${isReel ? `
+            <button data-action="studio-sheet" data-sheet="audio" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full bg-black/35 text-base backdrop-blur">♪</span><span class="text-xs font-bold drop-shadow">Audio</span></button>
+            <button data-action="studio-sheet" data-sheet="effects" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full bg-black/35 text-base backdrop-blur">✨</span><span class="text-xs font-bold drop-shadow">Effects</span></button>
+            <button data-action="studio-sheet" data-sheet="green" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full ${state.studioGreenBgId !== 'none' ? 'bg-indigo-600' : 'bg-black/35'} text-base backdrop-blur">🧑</span><span class="text-xs font-bold drop-shadow">Green screen</span></button>
+            <button data-action="studio-toggle-touchup" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full ${state.studioTouchUp ? 'bg-pink-500' : 'bg-black/35'} text-base backdrop-blur">🪄</span><div class="leading-tight"><span class="inline-block rounded bg-sky-500 px-1 text-[8px] font-extrabold">NEW</span><p class="text-xs font-bold drop-shadow">Touch up</p></div></button>
+            <button data-action="studio-cycle-length" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-dashed border-white/80 bg-black/35 text-xs font-extrabold backdrop-blur">${state.studioReelLength}</span><span class="text-xs font-bold drop-shadow">Length</span></button>
+          ` : `
+            <button data-action="studio-toggle-text" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full ${state.studioCreateTextMode ? 'bg-indigo-600' : 'bg-black/35'} font-display text-sm font-extrabold backdrop-blur">Aa</span><span class="text-xs font-bold drop-shadow">Create</span></button>
+            <button data-action="studio-toggle-boomerang" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full ${state.studioBoomerang ? 'bg-pink-600' : 'bg-black/35'} text-lg backdrop-blur">∞</span><span class="text-xs font-bold drop-shadow">Boomerang</span></button>
+            <button data-action="studio-toggle-layout" class="flex items-center gap-2.5 text-left"><span class="flex h-9 w-9 items-center justify-center rounded-full ${state.studioLayoutMode ? 'bg-blue-600' : 'bg-black/35'} text-base backdrop-blur">⊞</span><span class="text-xs font-bold drop-shadow">Layout</span></button>
+          `}
+        </div>
+
+        <!-- Shutter + Effects Bubbles (Images 2 & 3) -->
+        <div class="absolute inset-x-0 bottom-5 z-20 flex items-center justify-center gap-5">
+          <button data-action="studio-shutter" class="flex h-[74px] w-[74px] items-center justify-center rounded-full border-4 border-white bg-transparent p-1 transition-transform active:scale-90">
+            <span class="h-full w-full rounded-full ${isReel ? 'bg-gradient-to-tr from-pink-500 to-indigo-500' : 'bg-white'}"></span>
+          </button>
+          <div class="absolute right-6 flex items-center gap-2">
+            <button data-action="studio-quick-effect" data-id="vivid" class="flex h-11 w-11 items-center justify-center rounded-full border-2 ${state.studioEffectId === 'vivid' ? 'border-white scale-110' : 'border-white/50'} bg-gradient-to-br from-blue-500 to-orange-400 text-lg">🔥</button>
+            <button data-action="studio-quick-effect" data-id="warm" class="flex h-10 w-10 items-center justify-center rounded-full border ${state.studioEffectId === 'warm' ? 'border-white scale-110' : 'border-white/40'} bg-gradient-to-br from-emerald-600 to-amber-500 text-sm">☀️</button>
+          </div>
+        </div>
+
+        ${renderStudioSheet()}
+      </div>
+
+      ${renderStudioBottomTabs()}
+    </div>
+  `;
+}
+
+function renderStudioBottomTabs() {
+  return `
+    <footer class="flex items-center justify-between bg-black px-5 py-4">
+      <label class="flex h-10 w-10 cursor-pointer items-center justify-center overflow-hidden rounded-xl border border-white/40 bg-white/10" title="Gallery">
+        <img src="/assets/cafe.jpg" class="h-full w-full object-cover" />
+        <input id="studio-gallery-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+      </label>
+      <div class="flex items-center gap-5 font-display text-xs font-extrabold tracking-widest">
+        <button data-action="studio-tab" data-tab="story" class="${state.studioTab === 'story' ? 'text-white' : 'text-white/45'}">STORY</button>
+        <button data-action="studio-tab" data-tab="reel" class="${state.studioTab === 'reel' ? 'text-white' : 'text-white/45'}">REEL</button>
+        <button data-action="studio-tab" data-tab="templates" class="${state.studioTab === 'templates' ? 'text-white' : 'text-white/45'}">TEMPLATES</button>
+      </div>
+      <button data-action="studio-flip-camera" class="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-xl" title="Flip camera">🔄</button>
+    </footer>
+  `;
+}
+
+function renderStudioSheet() {
+  if (!state.studioSheet) return '';
+  if (state.studioSheet === 'audio') {
+    return `
+      <div class="absolute inset-x-0 bottom-0 z-30 max-h-[55%] overflow-y-auto rounded-t-3xl bg-[#14171f]/95 p-4 backdrop-blur-lg">
+        <div class="mb-3 flex items-center justify-between"><h4 class="font-display text-sm font-bold">Select Audio</h4><button data-action="studio-sheet-close" class="text-slate-400">✕</button></div>
+        <div class="space-y-2">
+          ${AUDIO_TRACKS.map((t) => `
+            <button data-action="studio-pick-audio" data-id="${esc(t.id)}" class="flex w-full items-center gap-3 rounded-2xl p-2 text-left ${state.studioAudioId === t.id ? 'bg-indigo-600/30 ring-1 ring-indigo-500' : 'hover:bg-white/10'}">
+              <img src="${esc(t.cover)}" class="h-11 w-11 rounded-xl object-cover" />
+              <div class="min-w-0 flex-1"><p class="truncate text-xs font-bold">${esc(t.title)}</p><p class="text-[11px] text-slate-400">${esc(t.artist)} · ${esc(t.mood)}</p></div>
+              <span class="text-sm">${state.studioAudioId === t.id ? '🔊' : '▶'}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+  if (state.studioSheet === 'effects') {
+    return `
+      <div class="absolute inset-x-0 bottom-0 z-30 rounded-t-3xl bg-[#14171f]/95 p-4 backdrop-blur-lg">
+        <div class="mb-3 flex items-center justify-between"><h4 class="font-display text-sm font-bold">Effects & Filters</h4><button data-action="studio-sheet-close" class="text-slate-400">✕</button></div>
+        <div class="no-scrollbar flex gap-2.5 overflow-x-auto pb-1">
+          ${STUDIO_EFFECTS.map((f) => `<button data-action="studio-pick-effect" data-id="${f.id}" class="flex shrink-0 flex-col items-center gap-1 rounded-2xl px-3.5 py-2.5 text-xs font-bold ${state.studioEffectId === f.id ? 'bg-indigo-600' : 'bg-white/10'}"><span class="text-lg">${f.icon}</span><span>${f.label}</span></button>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+  if (state.studioSheet === 'stickers') {
+    return `
+      <div class="absolute inset-x-0 bottom-0 z-30 max-h-[45%] overflow-y-auto rounded-t-3xl bg-[#14171f]/95 p-4 backdrop-blur-lg">
+        <div class="mb-3 flex items-center justify-between"><h4 class="font-display text-sm font-bold">Add Stickers</h4><button data-action="studio-sheet-close" class="text-slate-400">✕</button></div>
+        <div class="grid grid-cols-4 gap-2">
+          ${STUDIO_STICKERS.map((st) => `<button data-action="studio-add-sticker" data-st="${esc(st)}" class="flex h-12 items-center justify-center rounded-2xl bg-white/10 ${/^[A-Z0-9]+$/.test(st) ? 'text-xs font-extrabold' : 'text-2xl'} hover:bg-white/20">${esc(st)}</button>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+  if (state.studioSheet === 'green') {
+    return `
+      <div class="absolute inset-x-0 bottom-0 z-30 rounded-t-3xl bg-[#14171f]/95 p-4 backdrop-blur-lg">
+        <div class="mb-3 flex items-center justify-between"><h4 class="font-display text-sm font-bold">Green Screen Backdrops</h4><button data-action="studio-sheet-close" class="text-slate-400">✕</button></div>
+        <div class="flex gap-3">
+          ${GREEN_SCREEN_BGS.map((g) => `<button data-action="studio-pick-green" data-id="${g.id}" class="flex h-14 flex-1 items-center justify-center rounded-2xl border-2 text-xs font-bold ${state.studioGreenBgId === g.id ? 'border-white' : 'border-white/20'}" style="${g.css ? `background:${g.css}` : 'background:#1f2937'}">${g.label}</button>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+  return '';
+}
+
 function renderModals() {
-  let html = '';
+  let html = renderStudioOverlay();
 
   if (state.storyViewerIdx !== null) {
     const stories = getAllStories();
     const s = stories[state.storyViewerIdx];
     if (s) {
       html += `
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-3 backdrop-blur-sm">
-          <div class="relative flex h-[min(85vh,680px)] w-full max-w-sm flex-col overflow-hidden rounded-3xl bg-slate-900 shadow-2xl">
-            <div class="absolute inset-x-3 top-3 z-20 flex gap-1">
-              ${stories.map((_, i) => `<div class="h-1 flex-1 overflow-hidden rounded-full bg-white/30">${i < state.storyViewerIdx ? `<div class="h-full w-full bg-white"></div>` : i === state.storyViewerIdx ? `<div class="animate-story-progress h-full bg-white"></div>` : ''}</div>`).join('')}
-            </div>
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-3 backdrop-blur-sm">
+          <div class="relative flex h-[min(86vh,700px)] w-full max-w-sm flex-col overflow-hidden rounded-3xl bg-slate-900 shadow-2xl">
+            <div class="absolute inset-x-3 top-3 z-20 flex gap-1">${stories.map((_, i) => `<div class="h-1 flex-1 overflow-hidden rounded-full bg-white/30">${i < state.storyViewerIdx ? `<div class="h-full w-full bg-white"></div>` : i === state.storyViewerIdx ? `<div class="animate-story-progress h-full bg-white"></div>` : ''}</div>`).join('')}</div>
             <div class="absolute inset-x-4 top-7 z-20 flex items-center justify-between text-white">
-              <div class="flex items-center gap-2">${avatarHtml(s.authorName, s.authorAvatar, 'sm')}<div><p class="text-sm font-semibold">${esc(s.authorName)}</p><p class="text-[11px] text-white/75">${esc(relTime(s.createdAt))}</p></div></div>
+              <div class="flex items-center gap-2">${avatarHtml(s.authorName, s.authorAvatar, 'sm')}<div><p class="text-sm font-semibold">${esc(s.authorName)}</p><p class="text-[11px] text-white/75">${esc(relTime(s.createdAt))}${!s.isPublic ? ' · ★ Close Friends' : ''}</p></div></div>
               <div class="flex gap-1.5">
                 ${state.user && s.ownerId === state.user.uid && !s.isSample ? `<button data-action="delete-story" data-id="${esc(s.id)}" class="rounded-full bg-black/40 p-2 text-xs hover:bg-rose-600">🗑</button>` : ''}
-                <button data-action="close-story" class="rounded-full bg-black/40 px-2.5 py-1.5 text-xs hover:bg-black/60">✕</button>
+                <button data-action="close-story" class="rounded-full bg-black/40 px-2.5 py-1.5 text-xs">✕</button>
               </div>
             </div>
             <div class="relative flex flex-1 items-center justify-center overflow-hidden" style="${!safeMedia(s.mediaUrl) ? `background:${esc(safeGrad(s.bgGradient))}` : ''}">
@@ -1432,53 +1828,50 @@ function renderModals() {
     }
   }
 
+  if (state.reelCommentPostId) {
+    const rp = getAllPosts().find((x) => x.id === state.reelCommentPostId);
+    if (rp) {
+      const rcs = commentsFor(rp.id);
+      html += `
+        <div data-action="close-reel-comments" class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-3 sm:items-center backdrop-blur-sm">
+          <div class="flex max-h-[75vh] w-full max-w-md flex-col rounded-3xl bg-white shadow-2xl dark:bg-[#111827]" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800"><h3 class="text-sm font-bold">Comments (${rcs.length})</h3><button data-action="close-reel-comments" class="text-slate-400">✕</button></div>
+            <div class="flex-1 space-y-3 overflow-y-auto p-4">${rcs.length === 0 ? `<p class="py-8 text-center text-xs text-slate-500">No comments yet.</p>` : rcs.map((c) => `<div class="flex items-start gap-2.5">${avatarHtml(c.authorName, c.authorAvatar, 'xs')}<div class="min-w-0 flex-1 rounded-2xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800"><span class="font-bold">${esc(c.authorName)}</span><p class="mt-0.5">${esc(c.text)}</p></div></div>`).join('')}</div>
+            <form data-form="comment" data-id="${esc(rp.id)}" class="flex items-center gap-2 border-t border-slate-100 p-3 dark:border-slate-800"><input name="text" type="text" maxlength="1000" placeholder="Add a comment..." class="flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" /><button type="submit" class="rounded-full bg-gradient-to-tr from-pink-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white">Send</button></form>
+          </div>
+        </div>
+      `;
+    }
+  }
+
   if (state.composerOpen) {
     const liveGroups = getLiveGroups();
     html += `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
         <div class="animate-fade-in max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
-          <div class="flex items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-800">
-            <h2 class="font-display text-lg font-bold">Create on Siki</h2>
-            <button data-action="close-composer" class="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-          </div>
-          <div class="px-5 pt-4">
-            <div class="grid grid-cols-4 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-slate-800">
-              ${[['post', 'Post'], ['reel', 'Reel'], ['story', 'Story'], ['group', 'Group']].map(([m, l]) => `<button data-action="composer-mode" data-mode="${m}" class="rounded-xl py-2 text-xs font-semibold ${state.composerMode === m ? 'bg-white text-slate-900 shadow-sm dark:bg-[#111827] dark:text-white' : 'text-slate-500'}">${l}</button>`).join('')}
-            </div>
+          <div class="flex items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-800"><h2 class="font-display text-lg font-bold">Create on Siki</h2><button data-action="close-composer" class="text-slate-400">✕</button></div>
+          <div class="px-5 pt-4 flex gap-2">
+            <button data-action="open-studio" data-tab="story" class="flex-1 rounded-xl bg-gradient-to-r from-pink-600 to-indigo-600 py-2 text-xs font-bold text-white">📸 Open Camera Studio</button>
+            <button data-action="open-studio" data-tab="templates" class="flex-1 rounded-xl bg-white/10 border border-slate-200 py-2 text-xs font-bold dark:border-slate-700">✨ Templates</button>
           </div>
           <form data-form="composer" class="space-y-4 p-5">
             ${state.composerMode === 'group' ? `
               <input name="groupName" required maxlength="80" placeholder="Community Name" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-              <select name="groupCategory" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white">
-                ${['Photography', 'Travel', 'Lifestyle', 'Tech', 'Food', 'Music', 'Fitness', 'Gaming'].map((c) => `<option value="${c}">${c}</option>`).join('')}
-              </select>
+              <select name="groupCategory" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white">${['Photography', 'Travel', 'Lifestyle', 'Tech', 'Food', 'Music', 'Fitness', 'Gaming'].map((c) => `<option value="${c}">${c}</option>`).join('')}</select>
               <textarea name="groupDesc" required maxlength="400" rows="3" placeholder="What is this community about?" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white"></textarea>
             ` : `
-              ${state.composerMode === 'post' ? `<div class="flex gap-2"><button type="button" data-action="post-style" data-style="photo" class="flex-1 rounded-xl border py-2 text-xs font-semibold ${state.composerPostStyle === 'photo' ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300' : 'border-slate-200 dark:border-slate-700'}">🖼 Photo Post</button><button type="button" data-action="post-style" data-style="text" class="flex-1 rounded-xl border py-2 text-xs font-semibold ${state.composerPostStyle === 'text' ? 'border-fuchsia-500 bg-fuchsia-50 text-fuchsia-700 dark:bg-fuchsia-500/15 dark:text-fuchsia-300' : 'border-slate-200 dark:border-slate-700'}">✨ Status Card</button></div>` : ''}
-              <textarea name="caption" rows="3" maxlength="${state.composerMode === 'story' ? 240 : 2200}" placeholder="What's on your mind? Add #hashtags..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white"></textarea>
+              <textarea name="caption" rows="3" maxlength="2200" placeholder="What's on your mind? Add #hashtags..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white"></textarea>
+              <div class="flex flex-wrap gap-2">
+                <label class="cursor-pointer rounded-xl border border-dashed border-slate-300 px-3 py-2 text-xs font-semibold dark:border-slate-700">📷 Upload Photo<input id="composer-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label>
+                <input id="composer-url" type="url" placeholder="Or paste https:// .mp4 / image URL..." class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+              </div>
+              ${state.composerMedia ? `<div class="relative overflow-hidden rounded-2xl"><img src="${esc(state.composerMedia)}" class="max-h-48 w-full object-cover" /><button type="button" data-action="clear-composer-media" class="absolute right-2 top-2 rounded-full bg-black/60 px-2 py-1 text-xs text-white">✕</button></div>` : ''}
+              <input name="location" maxlength="80" placeholder="Add location (optional)" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+              ${liveGroups.length ? `<select name="groupId" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"><option value="">Main Feed</option>${liveGroups.map((g) => `<option value="${esc(g.id)}" ${state.composerGroupId === g.id ? 'selected' : ''}>Group: ${esc(g.name)}</option>`).join('')}</select>` : ''}
             `}
-            ${(state.composerMode !== 'post' || state.composerPostStyle === 'photo') ? `
-              <div class="space-y-2">
-                <div class="flex flex-wrap gap-2">
-                  <label class="cursor-pointer rounded-xl border border-dashed border-slate-300 px-3 py-2 text-xs font-semibold hover:border-blue-500 dark:border-slate-700">📷 Upload Photo<input id="composer-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label>
-                  <input id="composer-url" type="url" placeholder="${state.composerMode === 'reel' ? 'Paste https:// .mp4/.webm video or image URL...' : 'Or paste https:// image URL...'}" class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-                </div>
-                ${state.composerMedia ? `<div class="relative overflow-hidden rounded-2xl"><img src="${esc(state.composerMedia)}" class="max-h-48 w-full object-cover" /><button type="button" data-action="clear-composer-media" class="absolute right-2 top-2 rounded-full bg-black/60 px-2 py-1 text-xs text-white">✕</button></div>` : ''}
-              </div>
-            ` : ''}
-            <div class="flex flex-wrap gap-2">
-              ${GRADIENT_PRESETS.map((g) => `<button type="button" data-action="pick-gradient" data-css="${esc(g.css)}" class="h-7 w-7 rounded-full ${state.composerGradient === g.css ? 'ring-2 ring-blue-500 ring-offset-2' : ''}" style="background:${g.css}" title="${g.label}"></button>`).join('')}
-            </div>
-            ${state.composerMode === 'reel' ? `<input name="audioLabel" maxlength="100" value="Original Audio" placeholder="Audio label" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />` : ''}
-            ${state.composerMode === 'post' || state.composerMode === 'reel' ? `
-              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <input name="location" maxlength="80" placeholder="Add location (optional)" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-                ${state.composerMode === 'post' && liveGroups.length ? `<select name="groupId" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"><option value="">Main Feed</option>${liveGroups.map((g) => `<option value="${esc(g.id)}" ${state.composerGroupId === g.id ? 'selected' : ''}>Group: ${esc(g.name)}</option>`).join('')}</select>` : ''}
-              </div>
-            ` : ''}
-            <div class="flex items-center justify-between pt-2">
+            <div class="flex items-center justify-between">
               <button type="button" data-action="toggle-composer-public" class="rounded-full border border-slate-200 px-3 py-1.5 text-xs font-semibold dark:border-slate-700">${state.composerPublic ? '🌐 Public' : '🔒 Only me'}</button>
-              <button type="submit" class="rounded-xl bg-gradient-to-r from-blue-600 via-indigo-600 to-fuchsia-600 px-5 py-2.5 text-sm font-bold text-white shadow-md">Publish</button>
+              <button type="submit" class="rounded-xl bg-gradient-to-r from-blue-600 to-fuchsia-600 px-5 py-2.5 text-sm font-bold text-white">Publish</button>
             </div>
           </form>
         </div>
@@ -1491,23 +1884,14 @@ function renderModals() {
     html += `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
         <div class="w-full max-w-md rounded-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
-          <div class="flex items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-800">
-            <h3 class="font-display text-base font-bold">Edit Profile</h3>
-            <button data-action="close-edit-profile" class="text-slate-400 hover:text-slate-700">✕</button>
-          </div>
+          <div class="flex items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-800"><h3 class="font-display text-base font-bold">Edit Profile</h3><button data-action="close-edit-profile" class="text-slate-400">✕</button></div>
           <form data-form="edit-profile" class="space-y-3 p-5">
-            <div class="flex items-center gap-3">
-              ${avatarHtml(prof.displayName, state.editAvatar || prof.avatarUrl, 'lg')}
-              <div class="flex flex-wrap gap-2">
-                <label class="cursor-pointer rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold dark:border-slate-700">Avatar<input id="edit-avatar-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label>
-                <label class="cursor-pointer rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold dark:border-slate-700">Cover Banner<input id="edit-cover-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label>
-              </div>
-            </div>
-            <input name="displayName" value="${esc(prof.displayName)}" required maxlength="80" placeholder="Display Name" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-            <input name="username" value="${esc(prof.username)}" required maxlength="40" placeholder="Username" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-            <textarea name="bio" maxlength="280" rows="3" placeholder="Bio" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white">${esc(prof.bio || '')}</textarea>
-            <input name="location" value="${esc(prof.location || '')}" maxlength="80" placeholder="City / Location" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-            <input name="website" value="${esc(prof.website || '')}" maxlength="160" placeholder="https://your-site.com" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+            <div class="flex items-center gap-3">${avatarHtml(prof.displayName, state.editAvatar || prof.avatarUrl, 'lg')}<div class="flex flex-wrap gap-2"><label class="cursor-pointer rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold dark:border-slate-700">Avatar<input id="edit-avatar-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label><label class="cursor-pointer rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold dark:border-slate-700">Cover<input id="edit-cover-file" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" /></label></div></div>
+            <input name="displayName" value="${esc(prof.displayName)}" required maxlength="80" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+            <input name="username" value="${esc(prof.username)}" required maxlength="40" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+            <textarea name="bio" maxlength="280" rows="3" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white">${esc(prof.bio || '')}</textarea>
+            <input name="location" value="${esc(prof.location || '')}" maxlength="80" placeholder="Location" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
+            <input name="website" value="${esc(prof.website || '')}" maxlength="160" placeholder="https://..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
             <button type="submit" class="w-full rounded-xl bg-gradient-to-r from-blue-600 to-fuchsia-600 py-2.5 text-sm font-bold text-white">Save Changes</button>
           </form>
         </div>
@@ -1520,50 +1904,12 @@ function renderModals() {
     html += `
       <div data-action="close-explore-modal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
         <div class="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl dark:bg-[#111827]" onclick="event.stopPropagation()">
-          <div class="flex items-center justify-between px-4 py-3">
-            <div class="flex items-center gap-2">${avatarHtml(p.authorName, p.authorAvatar, 'sm')}<div><p class="text-sm font-bold">${esc(p.authorName)}</p><p class="text-xs text-slate-500">@${esc(p.authorUsername)}</p></div></div>
-            <button data-action="close-explore-modal" class="text-slate-400">✕</button>
-          </div>
+          <div class="flex items-center justify-between px-4 py-3"><div class="flex items-center gap-2">${avatarHtml(p.authorName, p.authorAvatar, 'sm')}<div><p class="text-sm font-bold">${esc(p.authorName)}</p><p class="text-xs text-slate-500">@${esc(p.authorUsername)}</p></div></div><button data-action="close-explore-modal" class="text-slate-400">✕</button></div>
           ${safeMedia(p.mediaUrl) ? `<img src="${esc(safeMedia(p.mediaUrl))}" class="max-h-[420px] w-full object-cover" />` : `<div class="flex min-h-[200px] items-center justify-center p-8 text-center" style="background:${esc(safeGrad(p.bgGradient))}"><p class="font-display text-xl font-bold text-white">${esc(p.caption)}</p></div>`}
-          <div class="p-4 text-sm">${safeMedia(p.mediaUrl) ? `<p>${esc(p.caption)}</p>` : ''}<p class="mt-2 text-xs text-slate-500">${reactionsFor(p.id).length} reactions · ${commentsFor(p.id).length} comments</p></div>
+          <div class="p-4 text-sm">${safeMedia(p.mediaUrl) ? `<p>${esc(p.caption)}</p>` : ''}<p class="mt-2 text-xs text-slate-500">${reactionsFor(p.id).length} likes · ${commentsFor(p.id).length} comments</p></div>
         </div>
       </div>
     `;
-  }
-
-  if (state.reelCommentPostId) {
-    const rp = getAllPosts().find((x) => x.id === state.reelCommentPostId);
-    if (rp) {
-      const rcs = commentsFor(rp.id);
-      html += `
-        <div data-action="close-reel-comments" class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-3 sm:items-center backdrop-blur-sm">
-          <div class="flex max-h-[75vh] w-full max-w-md flex-col rounded-3xl bg-white shadow-2xl dark:bg-[#111827]" onclick="event.stopPropagation()">
-            <div class="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
-              <h3 class="text-sm font-bold">Reel Comments (${rcs.length})</h3>
-              <button data-action="close-reel-comments" class="rounded-full px-2 py-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
-            </div>
-            <div class="flex-1 space-y-3 overflow-y-auto p-4">
-              ${rcs.length === 0 ? `<p class="py-8 text-center text-xs text-slate-500">No comments yet. Be the first!</p>` : rcs.map((c) => `
-                <div class="flex items-start gap-2.5">
-                  ${avatarHtml(c.authorName, c.authorAvatar, 'xs')}
-                  <div class="min-w-0 flex-1 rounded-2xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800">
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="font-bold">${esc(c.authorName)}</span>
-                      <span class="text-[10px] text-slate-400">${esc(relTime(c.createdAt))}</span>
-                    </div>
-                    <p class="mt-0.5 text-slate-700 dark:text-slate-300">${esc(c.text)}</p>
-                  </div>
-                </div>
-              `).join('')}
-            </div>
-            <form data-form="comment" data-id="${esc(rp.id)}" class="flex items-center gap-2 border-t border-slate-100 p-3 dark:border-slate-800">
-              <input name="text" type="text" maxlength="1000" placeholder="Add a comment..." class="flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white" />
-              <button type="submit" class="rounded-full bg-gradient-to-tr from-pink-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white">Send</button>
-            </form>
-          </div>
-        </div>
-      `;
-    }
   }
 
   if (state.signInOpen) {
@@ -1571,12 +1917,12 @@ function renderModals() {
     html += `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
         <div class="relative w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
-          <button data-action="close-signin" class="absolute right-4 top-4 text-slate-400 hover:text-slate-700">✕</button>
+          <button data-action="close-signin" class="absolute right-4 top-4 text-slate-400">✕</button>
           <img src="/assets/siki-icon.jpg" alt="Siki" class="mx-auto h-16 w-16 rounded-2xl object-cover shadow-lg ring-2 ring-indigo-500/30" />
           <h2 class="mt-4 font-display text-xl font-extrabold">Join Siki</h2>
-          <p class="mt-1.5 text-xs leading-relaxed text-slate-500">Sign in with Google to share posts, stories & reels, react, comment, follow friends, join groups, and chat live.</p>
+          <p class="mt-1.5 text-xs text-slate-500">Sign in with Google for Stories, Camera Studio, Templates, Reels, Groups & live Chat.</p>
           <button data-action="google-signin" class="mt-5 w-full rounded-2xl bg-slate-900 py-3 text-sm font-bold text-white dark:bg-white dark:text-slate-900">Sign in with Google</button>
-          ${(state.showBrowserLink || isAndroidWv) ? `<a href="${esc(normalizeLocalhostUrl())}" target="_blank" rel="noopener noreferrer" class="mt-3 inline-block text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">Open Siki in Chrome to Sign In ↗</a>` : ''}
+          ${(state.showBrowserLink || isAndroidWv) ? `<a href="${esc(normalizeLocalhostUrl())}" target="_blank" rel="noopener noreferrer" class="mt-3 inline-block text-xs font-semibold text-blue-500 hover:underline">Open Siki in Chrome to Sign In ↗</a>` : ''}
           ${state.authError ? `<p class="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">${esc(state.authError)}</p>` : ''}
         </div>
       </div>
@@ -1584,9 +1930,8 @@ function renderModals() {
   }
 
   if (state.toast) {
-    html += `<div class="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white shadow-xl lg:bottom-6 dark:bg-white dark:text-slate-900">${esc(state.toast)}</div>`;
+    html += `<div class="fixed bottom-24 left-1/2 z-[60] -translate-x-1/2 rounded-full bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white shadow-xl lg:bottom-6 dark:bg-white dark:text-slate-900">${esc(state.toast)}</div>`;
   }
-
   return html;
 }
 
@@ -1597,12 +1942,12 @@ function render() {
   const suggested = state.profiles.filter((p) => p.uid !== state.user?.uid && !fSet.has(p.uid)).slice(0, 4);
   const nav = [
     ['feed', '🏠', 'Home'],
-    ['explore', '🧭', 'Explore'],
+    ['explore', '🔍', 'Search'],
     ['reels', '🎬', 'Reels'],
     ['communities', '👥', 'Groups'],
     ['friends', '🤝', 'Friends'],
-    ['messages', '💬', 'Messages'],
-    ['notifications', '🔔', 'Activity', unread],
+    ['messages', '✈', 'Messages'],
+    ['notifications', '♡', 'Activity', unread],
     ['profile', '👤', 'Profile'],
   ];
 
@@ -1610,104 +1955,108 @@ function render() {
   if (!root) return;
   root.innerHTML = `
     <div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#090d16] dark:text-slate-100">
-      <header class="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200/80 bg-white/90 px-4 py-3 backdrop-blur lg:hidden dark:border-slate-800 dark:bg-[#0f1623]/90">
+      <!-- Mobile Header (Image 6 style: + | Siki | Heart) -->
+      <header class="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200/70 bg-white/95 px-4 py-3 backdrop-blur lg:hidden dark:border-slate-800/80 dark:bg-[#090d16]/95">
+        <button data-action="open-studio" data-tab="story" class="flex h-9 w-9 items-center justify-center rounded-full text-2xl font-light hover:bg-slate-100 dark:hover:bg-slate-800" title="Create">+</button>
         <button data-action="nav" data-tab="feed" class="flex items-center gap-2">
-          <img src="/assets/siki-icon.jpg" alt="Siki" class="h-8 w-8 rounded-xl object-cover shadow-sm ring-1 ring-slate-200 dark:ring-slate-700" />
-          <span class="font-display text-lg font-extrabold bg-gradient-to-r from-blue-600 via-indigo-600 to-fuchsia-600 bg-clip-text text-transparent">Siki</span>
+          <img src="/assets/siki-icon.jpg" alt="Siki" class="h-7 w-7 rounded-lg object-cover shadow-sm" />
+          <span class="font-display text-xl font-extrabold tracking-tight">Siki</span>
         </button>
-        <div class="flex items-center gap-1.5">
-          <button data-action="toggle-theme" class="rounded-full p-2 text-sm hover:bg-slate-100 dark:hover:bg-slate-800">${state.darkMode ? '☀️' : '🌙'}</button>
-          <button data-action="nav" data-tab="notifications" class="relative rounded-full p-2 text-sm hover:bg-slate-100 dark:hover:bg-slate-800">🔔${unread ? `<span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500"></span>` : ''}</button>
-          <button data-action="nav" data-tab="messages" class="rounded-full p-2 text-sm hover:bg-slate-100 dark:hover:bg-slate-800">💬</button>
+        <div class="flex items-center gap-1">
+          <button data-action="toggle-theme" class="rounded-full p-1.5 text-sm">${state.darkMode ? '☀️' : '🌙'}</button>
+          <button data-action="nav" data-tab="notifications" class="relative flex h-9 w-9 items-center justify-center rounded-full text-xl hover:bg-slate-100 dark:hover:bg-slate-800">♡${unread ? `<span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500"></span>` : ''}</button>
         </div>
       </header>
 
-      <div class="mx-auto flex max-w-[1380px] gap-6 px-3 pb-24 pt-4 sm:px-6 lg:pb-10 lg:pt-6">
+      <div class="mx-auto flex max-w-[1380px] gap-6 px-2.5 pb-28 pt-2 sm:px-6 lg:pb-10 lg:pt-6">
         <aside class="sticky top-6 hidden h-[calc(100vh-3rem)] w-60 shrink-0 flex-col justify-between lg:flex">
-          <div class="space-y-6">
+          <div class="space-y-5">
             <button data-action="nav" data-tab="feed" class="flex items-center gap-2.5 px-3">
-              <img src="/assets/siki-icon.jpg" alt="Siki" class="h-10 w-10 rounded-2xl object-cover shadow-md ring-1 ring-slate-200 dark:ring-slate-700" />
+              <img src="/assets/siki-icon.jpg" alt="Siki" class="h-10 w-10 rounded-2xl object-cover shadow-md" />
               <div class="text-left">
-                <p class="font-display text-xl font-extrabold leading-none bg-gradient-to-r from-blue-600 via-indigo-600 to-fuchsia-600 bg-clip-text text-transparent">Siki</p>
-                <p class="mt-0.5 text-[10px] font-semibold uppercase tracking-widest text-slate-400">Feed · Reels · Groups</p>
+                <p class="font-display text-xl font-extrabold leading-none">Siki</p>
+                <p class="mt-0.5 text-[10px] font-semibold uppercase tracking-widest text-slate-400">Stories · Reels · Groups</p>
               </div>
             </button>
             <nav class="space-y-1">
               ${nav.map(([id, icon, label, badge]) => `<button data-action="nav" data-tab="${id}" class="flex w-full items-center justify-between rounded-2xl px-3.5 py-2.5 text-sm font-semibold ${state.activeTab === id ? 'bg-white text-slate-900 shadow-sm dark:bg-[#111827] dark:text-white' : 'text-slate-600 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-slate-800/60'}"><span class="flex items-center gap-3"><span>${icon}</span>${label}</span>${badge ? `<span class="rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-bold text-white">${badge}</span>` : ''}</button>`).join('')}
             </nav>
-            <button data-action="open-composer" data-mode="post" class="w-full rounded-2xl bg-gradient-to-r from-blue-600 via-indigo-600 to-fuchsia-600 py-3 text-sm font-bold text-white shadow-lg hover:brightness-110">+ Create Post</button>
+            <button data-action="open-studio" data-tab="story" class="w-full rounded-2xl bg-gradient-to-r from-blue-600 via-indigo-600 to-fuchsia-600 py-3 text-sm font-bold text-white shadow-lg hover:brightness-110">📸 Camera Studio</button>
+            <button data-action="open-studio" data-tab="templates" class="w-full rounded-2xl border border-slate-200 bg-white py-2.5 text-xs font-bold hover:bg-slate-50 dark:border-slate-800 dark:bg-[#111827]">✨ Templates</button>
           </div>
-          <div class="space-y-3">
+          <div class="space-y-2.5">
             <button data-action="toggle-theme" class="flex w-full items-center justify-between rounded-2xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-xs font-semibold dark:border-slate-800 dark:bg-[#111827]"><span>${state.darkMode ? '☀️ Light mode' : '🌙 Dark mode'}</span><span class="text-[10px] text-slate-400">${state.darkMode ? 'ON' : 'OFF'}</span></button>
             ${state.authReady ? (me ? `<button data-action="open-profile" data-uid="${esc(me.uid)}" class="flex w-full items-center gap-2.5 rounded-2xl border border-slate-200/80 bg-white p-2.5 text-left dark:border-slate-800 dark:bg-[#111827]">${avatarHtml(me.displayName, me.avatarUrl, 'sm')}<div class="min-w-0 flex-1"><p class="truncate text-xs font-bold">${esc(me.displayName)}</p><p class="truncate text-[11px] text-slate-500">@${esc(me.username)}</p></div></button>` : `<button data-action="open-signin" class="w-full rounded-2xl border border-blue-200 bg-blue-50 py-2.5 text-xs font-bold text-blue-700 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300">Sign in with Google</button>`) : ''}
           </div>
         </aside>
 
-        <main class="mx-auto w-full min-w-0 max-w-[660px] flex-1">${renderMainContent()}</main>
+        <main class="mx-auto w-full min-w-0 max-w-[600px] flex-1">${renderMainContent()}</main>
 
         <aside class="sticky top-6 hidden h-fit w-72 shrink-0 space-y-4 xl:block">
           <section class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
-            <h3 class="font-display text-sm font-bold">Trending Topics</h3>
-            <div class="mt-3 flex flex-wrap gap-1.5">${TRENDING_TAGS.map((t) => `<button data-action="tag-search" data-tag="${t}" class="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-blue-100 hover:text-blue-700 dark:bg-slate-800 dark:text-slate-300">#${t}</button>`).join('')}</div>
+            <h3 class="font-display text-sm font-bold">Trending</h3>
+            <div class="mt-3 flex flex-wrap gap-1.5">${TRENDING_TAGS.map((t) => `<button data-action="tag-search" data-tag="${t}" class="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">#${t}</button>`).join('')}</div>
           </section>
           <section class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
-            <div class="flex items-center justify-between"><h3 class="font-display text-sm font-bold">People to Follow</h3><button data-action="nav" data-tab="friends" class="text-xs font-semibold text-blue-600 hover:underline">See all</button></div>
-            ${suggested.length === 0 ? `<p class="mt-3 text-xs text-slate-500">New creators who join will appear here.</p>` : `<div class="mt-3 space-y-3">${suggested.map((p) => `<div class="flex items-center gap-2.5"><button data-action="open-profile" data-uid="${esc(p.uid)}" class="flex min-w-0 flex-1 items-center gap-2 text-left">${avatarHtml(p.displayName, p.avatarUrl, 'sm')}<div class="min-w-0"><p class="truncate text-xs font-bold">${esc(p.displayName)}</p><p class="truncate text-[11px] text-slate-500">@${esc(p.username)}</p></div></button><button data-action="toggle-follow" data-uid="${esc(p.uid)}" data-name="${esc(p.displayName)}" class="rounded-lg bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-600 dark:bg-blue-500/15 dark:text-blue-300">Follow</button></div>`).join('')}</div>`}
+            <div class="flex items-center justify-between"><h3 class="font-display text-sm font-bold">People to Follow</h3><button data-action="nav" data-tab="friends" class="text-xs font-semibold text-blue-500">See all</button></div>
+            ${suggested.length === 0 ? `<p class="mt-3 text-xs text-slate-500">New creators appear here.</p>` : `<div class="mt-3 space-y-3">${suggested.map((p) => `<div class="flex items-center gap-2.5"><button data-action="open-profile" data-uid="${esc(p.uid)}" class="flex min-w-0 flex-1 items-center gap-2 text-left">${avatarHtml(p.displayName, p.avatarUrl, 'sm')}<div class="min-w-0"><p class="truncate text-xs font-bold">${esc(p.displayName)}</p><p class="truncate text-[11px] text-slate-500">@${esc(p.username)}</p></div></button><button data-action="toggle-follow" data-uid="${esc(p.uid)}" data-name="${esc(p.displayName)}" class="rounded-lg bg-blue-500/15 px-2.5 py-1 text-[11px] font-bold text-blue-500">Follow</button></div>`).join('')}</div>`}
           </section>
         </aside>
       </div>
 
-      <nav class="fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-slate-200 bg-white/95 px-2 py-2 backdrop-blur lg:hidden dark:border-slate-800 dark:bg-[#0f1623]/95">
-        <button data-action="nav" data-tab="feed" class="flex flex-col items-center gap-0.5 px-3 py-1 text-xs ${state.activeTab === 'feed' ? 'text-blue-600' : 'text-slate-500'}"><span class="text-lg">🏠</span><span class="text-[10px] font-semibold">Home</span></button>
-        <button data-action="nav" data-tab="explore" class="flex flex-col items-center gap-0.5 px-3 py-1 text-xs ${state.activeTab === 'explore' ? 'text-blue-600' : 'text-slate-500'}"><span class="text-lg">🧭</span><span class="text-[10px] font-semibold">Explore</span></button>
-        <button data-action="open-composer" data-mode="post" class="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-fuchsia-600 text-xl font-bold text-white shadow-md">+</button>
-        <button data-action="nav" data-tab="reels" class="flex flex-col items-center gap-0.5 px-3 py-1 text-xs ${state.activeTab === 'reels' ? 'text-blue-600' : 'text-slate-500'}"><span class="text-lg">🎬</span><span class="text-[10px] font-semibold">Reels</span></button>
-        <button data-action="nav" data-tab="profile" class="flex flex-col items-center gap-0.5 px-3 py-1 text-xs ${state.activeTab === 'profile' ? 'text-blue-600' : 'text-slate-500'}"><span class="text-lg">👤</span><span class="text-[10px] font-semibold">Profile</span></button>
+      <!-- Floating Pill Bottom Navigation Bar (Images 5 & 6 style) -->
+      <nav class="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/15 bg-[#12161f]/90 px-3 py-2 shadow-2xl backdrop-blur-xl lg:hidden">
+        <button data-action="nav" data-tab="feed" class="flex h-10 w-12 items-center justify-center rounded-full text-lg ${state.activeTab === 'feed' ? 'bg-white/20 text-white' : 'text-white/70'}" aria-label="Home">🏠</button>
+        <button data-action="nav" data-tab="reels" class="flex h-10 w-12 items-center justify-center rounded-full text-lg ${state.activeTab === 'reels' ? 'bg-white/20 text-white' : 'text-white/70'}" aria-label="Reels">▶</button>
+        <button data-action="nav" data-tab="messages" class="flex h-10 w-12 items-center justify-center rounded-full text-lg ${state.activeTab === 'messages' ? 'bg-white/20 text-white' : 'text-white/70'}" aria-label="Messages">✈</button>
+        <button data-action="nav" data-tab="explore" class="flex h-10 w-12 items-center justify-center rounded-full text-lg ${state.activeTab === 'explore' ? 'bg-white/20 text-white' : 'text-white/70'}" aria-label="Search">🔍</button>
+        <button data-action="nav" data-tab="profile" class="relative flex h-10 w-12 items-center justify-center rounded-full ${state.activeTab === 'profile' ? 'bg-white/20' : ''}" aria-label="Profile">
+          ${avatarHtml(me?.displayName || 'Me', me?.avatarUrl, 'xs')}
+          ${unread ? `<span class="absolute right-2 top-1.5 h-2 w-2 rounded-full bg-rose-500"></span>` : ''}
+        </button>
       </nav>
     </div>
     ${renderModals()}
   `;
 
-  // Bind dynamic file & search listeners
+  // Bind dynamic inputs
   const es = document.getElementById('explore-search');
-  if (es) {
-    es.addEventListener('input', (e) => {
-      state.exploreQuery = e.target.value;
-      render();
-      const ref = document.getElementById('explore-search');
-      if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
-    });
-  }
-  const cf = document.getElementById('composer-file');
-  if (cf) {
-    cf.addEventListener('change', async (e) => {
+  if (es) es.addEventListener('input', (e) => { state.exploreQuery = e.target.value; render(); const r = document.getElementById('explore-search'); if (r) { r.focus(); r.setSelectionRange(r.value.length, r.value.length); } });
+  const sci = document.getElementById('studio-caption-input');
+  if (sci) sci.addEventListener('input', (e) => { state.studioCaption = e.target.value; });
+  const sti = document.getElementById('studio-text-input');
+  if (sti) sti.addEventListener('input', (e) => { state.studioOverlayText = e.target.value; });
+  const sgf = document.getElementById('studio-gallery-file');
+  if (sgf) {
+    sgf.addEventListener('change', async (e) => {
       const f = e.target.files?.[0];
       if (!f) return;
       try {
-        state.composerMedia = await compressImage(f, 900, 440000);
-        render();
+        const compressed = await compressImage(f, 920, 440000);
+        if (state.studioLayoutMode) {
+          state.studioLayoutImages.push(compressed);
+          if (state.studioLayoutImages.length >= 2) {
+            state.studioMedia = compressed;
+            if (state.studioLayoutImages.length >= 4) { stopCamera(); state.studioScreen = 'editor'; }
+          }
+          render();
+        } else {
+          state.studioMedia = compressed;
+          stopCamera();
+          state.studioScreen = 'editor';
+          render();
+        }
       } catch (err) { toast(err.message); }
     });
   }
+  const cf = document.getElementById('composer-file');
+  if (cf) cf.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.composerMedia = await compressImage(f, 900, 440000); render(); } catch (err) { toast(err.message); } } });
   const ea = document.getElementById('edit-avatar-file');
-  if (ea) {
-    ea.addEventListener('change', async (e) => {
-      const f = e.target.files?.[0];
-      if (!f) return;
-      try { state.editAvatar = await compressImage(f, 280, 140000); render(); } catch (err) { toast(err.message); }
-    });
-  }
+  if (ea) ea.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.editAvatar = await compressImage(f, 280, 140000); render(); } catch (err) { toast(err.message); } } });
   const ec = document.getElementById('edit-cover-file');
-  if (ec) {
-    ec.addEventListener('change', async (e) => {
-      const f = e.target.files?.[0];
-      if (!f) return;
-      try { state.editCover = await compressImage(f, 920, 440000); render(); } catch (err) { toast(err.message); }
-    });
-  }
+  if (ec) ec.addEventListener('change', async (e) => { const f = e.target.files?.[0]; if (f) { try { state.editCover = await compressImage(f, 920, 440000); render(); } catch (err) { toast(err.message); } } });
 }
 
-let lastTap = 0;
 document.addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-action]');
   if (!btn) return;
@@ -1715,12 +2064,151 @@ document.addEventListener('click', async (e) => {
   if (!act) return;
   if (act === 'delete-notif') e.stopPropagation();
 
+  // Studio actions
+  if (act === 'open-studio') { openStudio(btn.dataset.tab || 'story'); return; }
+  if (act === 'close-studio') { closeStudio(); return; }
+  if (act === 'studio-tab') {
+    state.studioTab = btn.dataset.tab;
+    state.studioScreen = 'camera';
+    state.studioSheet = null;
+    if (state.studioTab === 'templates') stopCamera();
+    else void startCamera();
+    render();
+    return;
+  }
+  if (act === 'studio-back-camera') {
+    state.studioScreen = 'camera';
+    state.studioSheet = null;
+    render();
+    void startCamera();
+    return;
+  }
+  if (act === 'studio-flip-camera') {
+    state.studioFacing = state.studioFacing === 'environment' ? 'user' : 'environment';
+    void startCamera();
+    return;
+  }
+  if (act === 'studio-toggle-flash') { state.studioFlash = !state.studioFlash; render(); return; }
+  if (act === 'studio-cycle-speed') {
+    const sp = ['0.5×', '1×', '1.5×', '2×'];
+    state.studioSpeed = sp[(sp.indexOf(state.studioSpeed) + 1) % sp.length];
+    render();
+    return;
+  }
+  if (act === 'studio-cycle-timer') {
+    const ts = [0, 3, 10];
+    state.studioTimerSec = ts[(ts.indexOf(state.studioTimerSec) + 1) % ts.length];
+    render();
+    return;
+  }
+  if (act === 'studio-cycle-length') {
+    const ls = [15, 30, 60, 90];
+    state.studioReelLength = ls[(ls.indexOf(state.studioReelLength) + 1) % ls.length];
+    render();
+    return;
+  }
+  if (act === 'studio-toggle-text') { state.studioCreateTextMode = !state.studioCreateTextMode; render(); return; }
+  if (act === 'studio-toggle-boomerang') { state.studioBoomerang = !state.studioBoomerang; toast(state.studioBoomerang ? 'Boomerang ON ∞' : 'Boomerang OFF'); return; }
+  if (act === 'studio-toggle-layout') {
+    state.studioLayoutMode = !state.studioLayoutMode;
+    state.studioLayoutImages = [];
+    toast(state.studioLayoutMode ? 'Layout mode ON: snap or pick 2-4 photos!' : 'Layout mode OFF');
+    return;
+  }
+  if (act === 'studio-toggle-touchup') { state.studioTouchUp = !state.studioTouchUp; toast(state.studioTouchUp ? 'Touch up glow ON ✨' : 'Touch up OFF'); return; }
+  if (act === 'studio-toggle-frame') { state.studioFrameOn = !state.studioFrameOn; render(); return; }
+  if (act === 'studio-gradient') { state.studioGradient = btn.dataset.css; render(); return; }
+  if (act === 'studio-sheet') { state.studioSheet = state.studioSheet === btn.dataset.sheet ? null : btn.dataset.sheet; render(); return; }
+  if (act === 'studio-sheet-close') { state.studioSheet = null; render(); return; }
+  if (act === 'studio-pick-audio') {
+    state.studioAudioId = btn.dataset.id;
+    playTrackPreview(getSelectedAudio());
+    state.studioSheet = null;
+    render();
+    return;
+  }
+  if (act === 'studio-clear-audio') { stopTrackPreview(); state.studioAudioId = 'coastal-drift'; toast('Audio reset to Original'); return; }
+  if (act === 'studio-pick-effect' || act === 'studio-quick-effect') { state.studioEffectId = btn.dataset.id; state.studioSheet = null; render(); return; }
+  if (act === 'studio-pick-green') { state.studioGreenBgId = btn.dataset.id; state.studioSheet = null; render(); return; }
+  if (act === 'studio-add-sticker') { state.studioStickers.push(btn.dataset.st); state.studioSheet = null; render(); return; }
+  if (act === 'remove-sticker') { state.studioStickers.splice(Number(btn.dataset.idx), 1); render(); return; }
+  if (act === 'templates-subtab') { state.templatesSubTab = btn.dataset.tab; render(); return; }
+  if (act === 'toggle-save-template') {
+    const id = btn.dataset.id;
+    if (state.savedTemplates.has(id)) state.savedTemplates.delete(id);
+    else state.savedTemplates.add(id);
+    persistSavedTemplateIds(state.savedTemplates);
+    render();
+    return;
+  }
+  if (act === 'use-template') {
+    const tpl = TEMPLATES.find((t) => t.id === btn.dataset.id);
+    if (!tpl) return;
+    stopCamera();
+    state.studioTab = 'reel';
+    state.studioMedia = tpl.cover;
+    state.studioGradient = tpl.gradient;
+    state.studioOverlayText = tpl.overlayText;
+    state.studioStickers = tpl.sticker ? [tpl.sticker] : [];
+    state.studioAudioId = tpl.audioId || 'golden-hour';
+    state.studioScreen = 'editor';
+    playTrackPreview(getSelectedAudio());
+    render();
+    return;
+  }
+  if (act === 'studio-shutter') {
+    const snap = async () => {
+      const frame = captureCameraFrame();
+      if (state.studioLayoutMode && frame) {
+        state.studioLayoutImages.push(frame);
+        if (state.studioLayoutImages.length >= 2) {
+          state.studioMedia = frame;
+          if (state.studioLayoutImages.length >= 4) { stopCamera(); state.studioScreen = 'editor'; }
+        }
+        toast(`Captured slot ${state.studioLayoutImages.length}/4`);
+        render();
+        return;
+      }
+      state.studioMedia = frame || (state.studioCreateTextMode ? '' : '/assets/siki-icon.jpg');
+      stopCamera();
+      state.studioScreen = 'editor';
+      render();
+    };
+    if (state.studioTimerSec > 0) {
+      let c = state.studioTimerSec;
+      state.studioCountdown = c;
+      render();
+      const iv = window.setInterval(() => {
+        c--;
+        state.studioCountdown = c;
+        if (c <= 0) { window.clearInterval(iv); void snap(); }
+        else render();
+      }, 1000);
+    } else {
+      await snap();
+    }
+    return;
+  }
+  if (act === 'studio-publish') { await publishFromStudio(btn.dataset.target); return; }
+
+  // Core app actions
   if (act === 'nav') {
     if (btn.dataset.tab === 'profile') state.viewedProfileUid = state.user?.uid || null;
     state.activeTab = btn.dataset.tab;
-    if (state.activeTab !== 'reels') stopAmbientMusic();
-    else if (!state.reelMuted) startAmbientMusic();
+    if (state.activeTab !== 'reels') stopTrackPreview();
+    else if (!state.reelMuted) playTrackPreview(AUDIO_TRACKS[1]);
     render();
+  } else if (act === 'reels-filter') { state.reelsFilter = btn.dataset.filter; render(); }
+  else if (act === 'carousel-step') {
+    const p = getAllPosts().find((x) => x.id === btn.dataset.id);
+    if (p?.carousel?.length) {
+      const cur = state.carouselIdx[p.id] || 0;
+      state.carouselIdx[p.id] = (cur + Number(btn.dataset.dir) + p.carousel.length) % p.carousel.length;
+      render();
+    }
+  } else if (act === 'repost-post') {
+    const p = getAllPosts().find((x) => x.id === btn.dataset.id);
+    if (p) await repostPost(p);
   } else if (act === 'reel-tap') {
     const id = btn.dataset.id;
     const now = Date.now();
@@ -1730,83 +2218,39 @@ document.addEventListener('click', async (e) => {
       state.reelBurstId = id;
       const p = getAllPosts().find((x) => x.id === id);
       if (p) void reactToPost(p, 'love');
-      window.setTimeout(() => {
-        if (state.reelBurstId === id) {
-          state.reelBurstId = null;
-          render();
-        }
-      }, 900);
+      window.setTimeout(() => { if (state.reelBurstId === id) { state.reelBurstId = null; render(); } }, 900);
       render();
     } else {
       lastTap = now;
-      if (state.pausedReels.has(id)) {
-        state.pausedReels.delete(id);
-        if (!state.reelMuted) startAmbientMusic();
-      } else {
-        state.pausedReels.add(id);
-        stopAmbientMusic();
-      }
+      if (state.pausedReels.has(id)) { state.pausedReels.delete(id); if (!state.reelMuted) playTrackPreview(AUDIO_TRACKS[1]); }
+      else { state.pausedReels.add(id); stopTrackPreview(); }
       render();
     }
   } else if (act === 'reel-toggle-mute') {
     state.reelMuted = !state.reelMuted;
-    if (state.reelMuted) stopAmbientMusic();
-    else startAmbientMusic();
+    if (state.reelMuted) stopTrackPreview();
+    else playTrackPreview(AUDIO_TRACKS[1]);
     render();
-  } else if (act === 'open-reel-comments') {
-    state.reelCommentPostId = btn.dataset.id;
-    render();
-  } else if (act === 'close-reel-comments') {
-    state.reelCommentPostId = null;
-    render();
-  } else if (act === 'toggle-theme') {
-    state.darkMode = !state.darkMode;
-    applyTheme();
-    render();
-  } else if (act === 'open-signin') {
-    state.authError = '';
-    state.showBrowserLink = window.self !== window.top;
-    state.signInOpen = true;
-    render();
-  } else if (act === 'close-signin') {
-    state.signInOpen = false;
-    render();
-  } else if (act === 'google-signin') {
-    await doGoogleSignIn();
-  } else if (act === 'signout') {
-    await signOut(auth);
-    toast('Signed out.');
-  } else if (act === 'seed-starter') {
-    await seedStarter();
-  } else if (act === 'open-composer') {
+  } else if (act === 'open-reel-comments') { state.reelCommentPostId = btn.dataset.id; render(); }
+  else if (act === 'close-reel-comments') { state.reelCommentPostId = null; render(); }
+  else if (act === 'toggle-theme') { state.darkMode = !state.darkMode; applyTheme(); render(); }
+  else if (act === 'open-signin') { state.authError = ''; state.showBrowserLink = window.self !== window.top; state.signInOpen = true; render(); }
+  else if (act === 'close-signin') { state.signInOpen = false; render(); }
+  else if (act === 'google-signin') { await doGoogleSignIn(); }
+  else if (act === 'signout') { await signOut(auth); toast('Signed out.'); }
+  else if (act === 'seed-starter') { await seedStarter(); }
+  else if (act === 'open-composer') {
     if (!ensureSignedIn()) return;
     state.composerMode = btn.dataset.mode || 'post';
     state.composerGroupId = btn.dataset.gid || '';
     state.composerMedia = '';
     state.composerOpen = true;
     render();
-  } else if (act === 'close-composer') {
-    state.composerOpen = false;
-    render();
-  } else if (act === 'composer-mode') {
-    state.composerMode = btn.dataset.mode;
-    render();
-  } else if (act === 'post-style') {
-    state.composerPostStyle = btn.dataset.style;
-    render();
-  } else if (act === 'pick-gradient') {
-    state.composerGradient = btn.dataset.css;
-    render();
-  } else if (act === 'clear-composer-media') {
-    state.composerMedia = '';
-    render();
-  } else if (act === 'toggle-composer-public') {
-    state.composerPublic = !state.composerPublic;
-    render();
-  } else if (act === 'toggle-picker') {
-    state.openPickerPostId = state.openPickerPostId === btn.dataset.id ? null : btn.dataset.id;
-    render();
-  } else if (act === 'pick-react') {
+  } else if (act === 'close-composer') { state.composerOpen = false; render(); }
+  else if (act === 'clear-composer-media') { state.composerMedia = ''; render(); }
+  else if (act === 'toggle-composer-public') { state.composerPublic = !state.composerPublic; render(); }
+  else if (act === 'toggle-picker') { state.openPickerPostId = state.openPickerPostId === btn.dataset.id ? null : btn.dataset.id; render(); }
+  else if (act === 'pick-react') {
     const p = getAllPosts().find((x) => x.id === btn.dataset.id);
     state.openPickerPostId = null;
     if (p) await reactToPost(p, btn.dataset.type);
@@ -1823,93 +2267,38 @@ document.addEventListener('click', async (e) => {
     if (state.openComments.has(id)) state.openComments.delete(id);
     else state.openComments.add(id);
     render();
-  } else if (act === 'delete-comment') {
-    await deleteDoc(doc(db, 'comments', btn.dataset.id));
-  } else if (act === 'delete-post') {
-    await deleteDoc(doc(db, 'posts', btn.dataset.id));
-    toast('Post deleted.');
-  } else if (act === 'bookmark-post') {
-    const p = getAllPosts().find((x) => x.id === btn.dataset.id);
-    if (p) await toggleBookmark(p);
-  } else if (act === 'share-post') {
-    const url = `${window.location.origin}/?post=${encodeURIComponent(btn.dataset.id)}`;
-    navigator.clipboard?.writeText(url);
-    toast('Post link copied!');
-  } else if (act === 'tag-search') {
-    state.exploreQuery = `#${btn.dataset.tag}`;
-    state.activeTab = 'explore';
-    render();
-  } else if (act === 'open-explore-post') {
-    state.exploreModalPost = getAllPosts().find((x) => x.id === btn.dataset.id) || null;
-    render();
-  } else if (act === 'close-explore-modal') {
-    state.exploreModalPost = null;
-    render();
-  } else if (act === 'group-cat') {
-    state.groupCategory = btn.dataset.cat;
-    render();
-  } else if (act === 'join-group') {
-    const g = getAllGroups().find((x) => x.id === btn.dataset.id);
-    if (g) await toggleJoinGroup(g);
-  } else if (act === 'friends-filter') {
-    state.friendsFilter = btn.dataset.filter;
-    render();
-  } else if (act === 'toggle-follow') {
-    await toggleFollow(btn.dataset.uid, btn.dataset.name);
-  } else if (act === 'open-profile') {
-    state.viewedProfileUid = btn.dataset.uid;
-    state.activeTab = 'profile';
-    render();
-  } else if (act === 'profile-subtab') {
-    state.profileSubTab = btn.dataset.tab;
-    render();
-  } else if (act === 'start-chat' || act === 'select-chat') {
-    state.activeChatUid = btn.dataset.uid;
-    state.activeTab = 'messages';
-    render();
-  } else if (act === 'read-notif') {
-    await updateDoc(doc(db, 'notifications', btn.dataset.id), { read: true });
-  } else if (act === 'mark-all-read') {
-    for (const n of state.notifications.filter((x) => !x.read)) {
-      await updateDoc(doc(db, 'notifications', n.id), { read: true });
-    }
-    toast('All caught up!');
-  } else if (act === 'delete-notif') {
-    await deleteDoc(doc(db, 'notifications', btn.dataset.id));
-  } else if (act === 'view-story') {
+  } else if (act === 'delete-comment') { await deleteDoc(doc(db, 'comments', btn.dataset.id)); }
+  else if (act === 'delete-post') { await deleteDoc(doc(db, 'posts', btn.dataset.id)); toast('Post deleted.'); }
+  else if (act === 'bookmark-post') { const p = getAllPosts().find((x) => x.id === btn.dataset.id); if (p) await toggleBookmark(p); }
+  else if (act === 'share-post') { navigator.clipboard?.writeText(`${window.location.origin}/?post=${encodeURIComponent(btn.dataset.id)}`); toast('Link copied!'); }
+  else if (act === 'tag-search') { state.exploreQuery = `#${btn.dataset.tag}`; state.activeTab = 'explore'; render(); }
+  else if (act === 'open-explore-post') { state.exploreModalPost = getAllPosts().find((x) => x.id === btn.dataset.id) || null; render(); }
+  else if (act === 'close-explore-modal') { state.exploreModalPost = null; render(); }
+  else if (act === 'group-cat') { state.groupCategory = btn.dataset.cat; render(); }
+  else if (act === 'join-group') { const g = getAllGroups().find((x) => x.id === btn.dataset.id); if (g) await toggleJoinGroup(g); }
+  else if (act === 'friends-filter') { state.friendsFilter = btn.dataset.filter; render(); }
+  else if (act === 'toggle-follow') { await toggleFollow(btn.dataset.uid, btn.dataset.name); }
+  else if (act === 'open-profile') { state.viewedProfileUid = btn.dataset.uid; state.activeTab = 'profile'; render(); }
+  else if (act === 'profile-subtab') { state.profileSubTab = btn.dataset.tab; render(); }
+  else if (act === 'start-chat' || act === 'select-chat') { state.activeChatUid = btn.dataset.uid; state.activeTab = 'messages'; render(); }
+  else if (act === 'read-notif') { await updateDoc(doc(db, 'notifications', btn.dataset.id), { read: true }); }
+  else if (act === 'mark-all-read') { for (const n of state.notifications.filter((x) => !x.read)) await updateDoc(doc(db, 'notifications', n.id), { read: true }); toast('All caught up!'); }
+  else if (act === 'delete-notif') { await deleteDoc(doc(db, 'notifications', btn.dataset.id)); }
+  else if (act === 'view-story') {
     state.storyViewerIdx = Number(btn.dataset.idx);
     window.clearTimeout(state.storyTimer);
     state.storyTimer = window.setTimeout(() => {
-      if (state.storyViewerIdx !== null && state.storyViewerIdx + 1 < getAllStories().length) {
-        state.storyViewerIdx++;
-      } else state.storyViewerIdx = null;
+      if (state.storyViewerIdx !== null && state.storyViewerIdx + 1 < getAllStories().length) state.storyViewerIdx++;
+      else state.storyViewerIdx = null;
       render();
     }, 6000);
     render();
-  } else if (act === 'close-story') {
-    window.clearTimeout(state.storyTimer);
-    state.storyViewerIdx = null;
-    render();
-  } else if (act === 'prev-story') {
-    state.storyViewerIdx = Math.max(0, state.storyViewerIdx - 1);
-    render();
-  } else if (act === 'next-story') {
-    state.storyViewerIdx = state.storyViewerIdx + 1 < getAllStories().length ? state.storyViewerIdx + 1 : null;
-    render();
-  } else if (act === 'delete-story') {
-    await deleteDoc(doc(db, 'stories', btn.dataset.id));
-    state.storyViewerIdx = null;
-    toast('Story deleted.');
-  } else if (act === 'open-edit-profile') {
-    const p = getCurrentProfile();
-    state.editAvatar = p?.avatarUrl || '';
-    state.editCover = p?.coverUrl || '';
-    state.editProfileOpen = true;
-    render();
-  } else if (act === 'close-edit-profile') {
-    state.editProfileOpen = false;
-    render();
-  }
+  } else if (act === 'close-story') { window.clearTimeout(state.storyTimer); state.storyViewerIdx = null; render(); }
+  else if (act === 'prev-story') { state.storyViewerIdx = Math.max(0, state.storyViewerIdx - 1); render(); }
+  else if (act === 'next-story') { state.storyViewerIdx = state.storyViewerIdx + 1 < getAllStories().length ? state.storyViewerIdx + 1 : null; render(); }
+  else if (act === 'delete-story') { await deleteDoc(doc(db, 'stories', btn.dataset.id)); state.storyViewerIdx = null; toast('Story deleted.'); }
+  else if (act === 'open-edit-profile') { const p = getCurrentProfile(); state.editAvatar = p?.avatarUrl || ''; state.editCover = p?.coverUrl || ''; state.editProfileOpen = true; render(); }
+  else if (act === 'close-edit-profile') { state.editProfileOpen = false; render(); }
 });
 
 document.addEventListener('submit', async (e) => {
@@ -1929,11 +2318,7 @@ document.addEventListener('submit', async (e) => {
     form.reset();
   } else if (kind === 'story-reply') {
     const txt = String(fd.get('text') || '').trim();
-    if (txt) {
-      await emitNotif(form.dataset.owner, 'story_reply', `replied to your story: "${txt}"`, form.dataset.id);
-      toast('Story reply sent!');
-      form.reset();
-    }
+    if (txt) { await emitNotif(form.dataset.owner, 'story_reply', `replied to your story: "${txt}"`, form.dataset.id); toast('Story reply sent!'); form.reset(); }
   } else if (kind === 'composer') {
     const u = ensureSignedIn();
     const me = getCurrentProfile();
@@ -1947,50 +2332,16 @@ document.addEventListener('submit', async (e) => {
         const desc = String(fd.get('groupDesc') || '').trim();
         const cat = String(fd.get('groupCategory') || 'Lifestyle');
         if (!name || !desc) { toast('Enter group name and description.'); return; }
-        const ref = await addDoc(collection(db, 'groups'), {
-          ownerId: u.uid,
-          name: name.slice(0, 80),
-          description: desc.slice(0, 400),
-          category: cat,
-          coverUrl: media,
-          bgGradient: media ? '' : state.composerGradient,
-          isPublic: state.composerPublic,
-          createdAt: now,
-        });
-        await setDoc(doc(db, 'groupMembers', `${ref.id}_${u.uid}`), {
-          groupId: ref.id,
-          groupOwnerId: u.uid,
-          groupIsPublic: state.composerPublic,
-          ownerId: u.uid,
-          memberName: me.displayName,
-          memberAvatar: safeAvatarRef(me.avatarUrl),
-          createdAt: now,
-        });
+        const ref = await addDoc(collection(db, 'groups'), { ownerId: u.uid, name: name.slice(0, 80), description: desc.slice(0, 400), category: cat, coverUrl: media, bgGradient: media ? '' : state.composerGradient, isPublic: state.composerPublic, createdAt: now });
+        await setDoc(doc(db, 'groupMembers', `${ref.id}_${u.uid}`), { groupId: ref.id, groupOwnerId: u.uid, groupIsPublic: state.composerPublic, ownerId: u.uid, memberName: me.displayName, memberAvatar: safeAvatarRef(me.avatarUrl), createdAt: now });
         state.activeTab = 'communities';
         toast(`Group "${name}" created!`);
-      } else if (state.composerMode === 'story') {
-        const caption = String(fd.get('caption') || '').trim();
-        if (!caption && !media) { toast('Add a photo or caption.'); return; }
-        await addDoc(collection(db, 'stories'), {
-          ownerId: u.uid,
-          authorName: me.displayName,
-          authorUsername: me.username,
-          authorAvatar: me.avatarUrl || '',
-          caption: caption.slice(0, 240),
-          mediaUrl: media,
-          bgGradient: media ? '' : state.composerGradient,
-          isPublic: state.composerPublic,
-          expiresAt: new Date(Date.now() + 86400 * 1000).toISOString(),
-          createdAt: now,
-        });
-        toast('Story shared!');
       } else {
         const caption = String(fd.get('caption') || '').trim();
         if (!caption) { toast('Write a caption first.'); return; }
         const gid = String(fd.get('groupId') || '');
         const grp = gid ? getLiveGroups().find((g) => g.id === gid) : null;
-        const type = state.composerMode === 'reel' ? 'reel' : (state.composerPostStyle === 'text' || !media ? 'text' : 'photo');
-        const isPub = grp && !grp.isPublic ? false : state.composerPublic;
+        const type = isVideoUrl(media) ? 'reel' : (media ? 'photo' : 'text');
         await addDoc(collection(db, 'posts'), {
           ownerId: u.uid,
           authorName: me.displayName,
@@ -1998,31 +2349,29 @@ document.addEventListener('submit', async (e) => {
           authorAvatar: me.avatarUrl || '',
           type,
           caption: caption.slice(0, 2200),
-          mediaUrl: type === 'text' ? '' : (media || (type === 'reel' ? '/assets/coast.jpg' : '')),
+          mediaUrl: type === 'text' ? '' : media,
           bgGradient: type === 'text' ? state.composerGradient : '',
-          audioLabel: type === 'reel' ? String(fd.get('audioLabel') || 'Original Audio').slice(0, 100) : '',
+          audioLabel: type === 'reel' ? 'Original Audio' : '',
           location: String(fd.get('location') || '').slice(0, 80),
           tags: extractTags(caption),
           groupId: grp ? grp.id : '',
           groupName: grp ? grp.name : '',
-          isPublic: isPub,
+          isPublic: grp && !grp.isPublic ? false : state.composerPublic,
           createdAt: now,
           updatedAt: now,
         });
         state.activeTab = type === 'reel' ? 'reels' : 'feed';
-        toast(type === 'reel' ? 'Reel published!' : 'Post shared!');
+        toast('Published!');
       }
       state.composerOpen = false;
       state.composerMedia = '';
       render();
-    } catch (err) {
-      toast(err.message || 'Publish failed.');
-    }
+    } catch (err) { toast(err.message || 'Publish failed.'); }
   } else if (kind === 'edit-profile') {
     const u = ensureSignedIn();
     if (!u) return;
     try {
-      const updates = {
+      await updateDoc(doc(db, 'profiles', u.uid), {
         displayName: String(fd.get('displayName') || '').trim().slice(0, 80),
         username: String(fd.get('username') || '').trim().toLowerCase().replace(/[^a-z0-9._]/g, '').slice(0, 40),
         bio: String(fd.get('bio') || '').trim().slice(0, 280),
@@ -2031,14 +2380,11 @@ document.addEventListener('submit', async (e) => {
         avatarUrl: state.editAvatar || '',
         coverUrl: state.editCover || '',
         updatedAt: new Date().toISOString(),
-      };
-      await updateDoc(doc(db, 'profiles', u.uid), updates);
+      });
       state.editProfileOpen = false;
       toast('Profile saved!');
       render();
-    } catch (err) {
-      toast(err.message || 'Could not update profile.');
-    }
+    } catch (err) { toast(err.message || 'Could not update profile.'); }
   }
 });
 
